@@ -13,7 +13,9 @@ const password = ref('')
 const pending = ref(false)
 const error = ref('')
 
+/** 校验并提交登录表单，登录成功后进入项目列表。 */
 async function submit() {
+  // 请求完成前忽略重复提交，避免多次创建会话。
   if (pending.value) return
   if (!username.value.trim() || !password.value) {
     error.value = '请输入用户名和密码'

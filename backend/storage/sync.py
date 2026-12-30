@@ -24,6 +24,7 @@ from backend.storage.schema import Base
 
 
 def _add_column(conn: Connection, column: Column) -> None:
+    """安全补建缺失列，无法为已有记录填充必填值时中止同步。"""
     table = column.table
     fmt = conn.dialect.identifier_preparer
     name = fmt.format_table(table)
@@ -39,14 +40,12 @@ def _add_column(conn: Connection, column: Column) -> None:
             temporary_default = True
         elif conn.scalar(select(1).select_from(table).limit(1)):
             raise RuntimeError(
-                f"{table.name}.{column.name} 为新增必填列，表中已有数据。"
-                "请提供 server_default 或先回填历史数据。"
+                f"Cannot add required column {table.name}.{column.name} to a nonempty table. "
+                "Provide a server_default or backfill existing rows first."
             )
     conn.exec_driver_sql(f"ALTER TABLE {name} ADD COLUMN {definition}")
     if temporary_default:
-        conn.exec_driver_sql(
-            f"ALTER TABLE {name} ALTER COLUMN {fmt.quote(column.name)} DROP DEFAULT"
-        )
+        conn.exec_driver_sql(f"ALTER TABLE {name} ALTER COLUMN {fmt.quote(column.name)} DROP DEFAULT")
 
 
 def sync_tables(conn: Connection, metadata: MetaData) -> None:
@@ -66,7 +65,7 @@ def sync_tables(conn: Connection, metadata: MetaData) -> None:
         key = (None, name)
         current = {col["name"]: col for col in columns[key]}
         if keys[key]["constrained_columns"] != table.primary_key.columns.keys():
-            raise RuntimeError(f"{name} 的主键与 ORM 不符，请核对现有表结构")
+            raise RuntimeError(f"The primary key of {name} does not match the ORM definition.")
         if table.comment and comments[key]["text"] != table.comment:
             conn.execute(SetTableComment(table))
         for col in table.columns:
@@ -79,9 +78,9 @@ def sync_tables(conn: Connection, metadata: MetaData) -> None:
                 actual_type = actual["type"].compile(dialect=conn.dialect)
                 if expected_type != actual_type or actual["nullable"] != col.nullable:
                     raise RuntimeError(
-                        f"{name}.{col.name} 与 ORM 不一致，"
-                        f"数据库为 {actual_type} (nullable={actual['nullable']})，"
-                        f"预期 {expected_type} (nullable={col.nullable})。请先核对并调整表结构。"
+                        f"Column mismatch for {name}.{col.name}. "
+                        f"Found {actual_type} (nullable={actual['nullable']}), "
+                        f"expected {expected_type} (nullable={col.nullable})."
                     )
             if col.comment and current.get(col.name, {}).get("comment") != col.comment:
                 conn.execute(SetColumnComment(col))
@@ -90,9 +89,7 @@ def sync_tables(conn: Connection, metadata: MetaData) -> None:
     metadata.create_all(conn)
     for table, names in added.items():
         for constraint in table.constraints:
-            if isinstance(constraint, UniqueConstraint) and names.intersection(
-                constraint.columns.keys()
-            ):
+            if isinstance(constraint, UniqueConstraint) and names.intersection(constraint.columns.keys()):
                 conn.execute(AddConstraint(constraint, isolate_from_table=False))
         for index in table.indexes:
             if names.intersection(index.columns.keys()):
@@ -117,22 +114,17 @@ async def _create_database(engine: AsyncEngine) -> None:
     )
     try:
         # 多进程同时首次启动时，持锁再检查。连接关闭后释放会话锁。
-        await admin.execute(
-            "SELECT pg_advisory_lock(hashtext($1))", f"draw-pivot:{name}"
-        )
+        await admin.execute("SELECT pg_advisory_lock(hashtext($1))", f"draw-pivot:{name}")
         if not await admin.fetchval("SELECT 1 FROM pg_database WHERE datname=$1", name):
-            statement = await admin.fetchval(
-                "SELECT format('CREATE DATABASE %I', $1::text)", name
-            )
+            statement = await admin.fetchval("SELECT format('CREATE DATABASE %I', $1::text)", name)
             await admin.execute(statement)
     finally:
         await admin.close()
 
 
 def _create_tables(connection: Connection) -> None:
-    connection.execute(
-        text("SELECT pg_advisory_xact_lock(hashtext('draw-pivot:schema'))")
-    )
+    """获取事务级锁后同步表结构，避免多个进程重复执行建表操作。"""
+    connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('draw-pivot:schema'))"))
     sync_tables(connection, Base.metadata)
 
 
@@ -140,10 +132,11 @@ async def init_db_schema(engine: AsyncEngine) -> None:
     """启动时检查数据库，并在同一事务中补建表、列和相关约束。"""
     name = engine.url.database
     if not name or not name.strip() or "\x00" in name or len(name.encode("utf-8")) > 63:
-        raise ValueError("DB_NAME 必须是 1 至 63 字节的 PostgreSQL 数据库名")
+        raise ValueError("DB_NAME must be a valid PostgreSQL database name of 1 to 63 bytes.")
     try:
         connection = await engine.connect()
     except (DBAPIError, asyncpg.InvalidCatalogNameError) as exc:
+        # 仅在 PostgreSQL 明确报告目标库不存在时建库，认证失败等错误直接上抛。
         if getattr(getattr(exc, "orig", exc), "sqlstate", None) != "3D000":
             raise
         await _create_database(engine)

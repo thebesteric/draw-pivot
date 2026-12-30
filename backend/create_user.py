@@ -2,25 +2,29 @@ import argparse
 import asyncio
 from getpass import getpass
 
-from sqlalchemy.exc import IntegrityError
+from agile.utils import LogHelper
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.config import get_settings
-from backend.core.security import passwords
+from backend.services.auth_service import AuthService
+from backend.services.errors import Conflict
 from backend.storage.database import create_engine
-from backend.storage.schema import User
 from backend.storage.sync import init_db_schema
+
+logger = LogHelper.get_logger(title="[CREATE-USER]")
 
 
 async def create_user(username: str, password: str):
+    """确认数据库结构就绪后创建工作台账号，退出前释放连接池。"""
     engine = create_engine(get_settings())
     try:
         await init_db_schema(engine)
         async with AsyncSession(engine) as db:
-            db.add(User(username=username, password_hash=passwords.hash(password)))
-            await db.commit()
-    except IntegrityError:
-        raise SystemExit("用户名已存在") from None
+            await AuthService(db).create_user(username, password)
+    except Conflict as exc:
+        message = "用户名已存在" if exc.code == "USERNAME_TAKEN" else "创建账号失败"
+        logger.warning("%s code=%s", message, exc.code)
+        raise SystemExit(1) from None
     finally:
         await engine.dispose()
 
@@ -35,4 +39,4 @@ if __name__ == "__main__":
     if not 8 <= len(password) <= 256 or password != getpass("确认密码: "):
         parser.error("密码需要 8 至 256 个字符，两次输入必须一致")
     asyncio.run(create_user(username, password))
-    print(f"已创建用户 {username}")
+    logger.info("已创建用户 %s", username)

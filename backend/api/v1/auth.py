@@ -1,112 +1,78 @@
-import secrets
-from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Response
-from fastapi.concurrency import run_in_threadpool
-from pydantic import UUID7, BaseModel, Field, SecretStr
-from sqlalchemy import select
+from agile.utils import LogHelper
+from agile.web import R
+from fastapi import APIRouter, Depends, Response
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from backend.api.responses import DATETIME_FORMAT
 from backend.core.config import Settings, get_settings
-from backend.core.security import passwords, token_digest
+from backend.schemas.auth import Credentials, LoginResponse, Profile, TokenResponse
+from backend.services.auth_service import AuthService
+from backend.services.errors import Unauthorized
 from backend.storage.database import Database
-from backend.storage.schema import Session, User
 
+logger = LogHelper.get_logger(title="[AUTH]")
 router = APIRouter(prefix="/auth", tags=["auth"])
-COOKIE = "draw_pivot_session"
-# 未注册的用户名也执行一次密码校验。
-DUMMY_HASH = passwords.hash(secrets.token_urlsafe(32))
-SessionToken = Annotated[str | None, Cookie(alias=COOKIE)]
+bearer = HTTPBearer(auto_error=False, description="填写令牌原文，Swagger 自动添加 Bearer 前缀。")
 
 
-class Credentials(BaseModel):
-    username: str = Field(min_length=1, max_length=64)
-    password: SecretStr = Field(min_length=1, max_length=256)
+def bearer_token(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
+) -> str:
+    """只接受 Authorization 请求头中的单个 Bearer 凭据，缺失时统一返回 401。"""
+    if not credentials or len(credentials.credentials.split()) != 1:
+        raise Unauthorized("SESSION_REQUIRED", "A bearer token is required.")
+    return credentials.credentials
 
 
-class Profile(BaseModel):
-    id: UUID7
-    username: str
+BearerToken = Annotated[str, Depends(bearer_token)]
 
 
-@router.post("/login", response_model=Profile)
-async def login(
-    data: Credentials,
-    response: Response,
-    db: Database,
-    settings: Annotated[Settings, Depends(get_settings)],
-):
-    user = await db.scalar(select(User).where(User.username == data.username.strip()))
-    valid = await run_in_threadpool(
-        passwords.verify,
-        data.password.get_secret_value(),
-        user.password_hash if user else DUMMY_HASH,
-    )
-    if not user or not user.is_active or not valid:
-        raise HTTPException(401, "用户名或密码错误")
-
-    db.info["audit_actor"] = user.username
-    token = secrets.token_urlsafe(32)
-    ttl = timedelta(minutes=settings.session_ttl_minutes)
-    db.add(
-        Session(
-            token_hash=token_digest(token),
-            user_id=user.id,
-            expires_at=datetime.now(UTC) + ttl,
-        )
-    )
-    await db.commit()
-    response.set_cookie(
-        COOKIE,
-        token,
-        max_age=int(ttl.total_seconds()),
-        path="/api",
-        httponly=True,
-        secure=settings.cookie_secure,
-        samesite="lax",
-    )
-    return user
+def auth_service(db: Database, settings: Annotated[Settings, Depends(get_settings)]) -> AuthService:
+    """使用当前请求的数据库会话和签名配置创建认证服务。"""
+    return AuthService(db, settings)
 
 
-async def current_user(db: Database, token: SessionToken = None) -> User:
-    if token:
-        user = await db.scalar(
-            select(User)
-            .join(Session)
-            .where(
-                Session.token_hash == token_digest(token),
-                Session.revoked_at.is_(None),
-                Session.expires_at > datetime.now(UTC),
-                User.is_active.is_(True),
-            )
-        )
-        if user:
-            db.info["audit_actor"] = user.username
-            return user
-    raise HTTPException(401, "请重新登录")
+Auth = Annotated[AuthService, Depends(auth_service)]
 
 
-@router.get("/me", response_model=Profile)
-async def me(user: Annotated[User, Depends(current_user)]):
-    return user
+async def current_user(auth: Auth, token: BearerToken) -> Profile:
+    """仅用访问令牌认证业务请求，刷新凭据不能直接访问项目。"""
+    return await auth.current_user(token)
 
 
-@router.post("/logout", status_code=204)
-async def logout(response: Response, db: Database, token: SessionToken = None):
-    if token:
-        active_session = (
-            select(Session, User.username)
-            .join(User)
-            .where(
-                Session.token_hash == token_digest(token),
-                Session.revoked_at.is_(None),
-            )
-            .with_for_update(of=Session)
-        )
-        row = (await db.execute(active_session)).one_or_none()
-        if row:
-            session, username = row
-            db.info["audit_actor"] = username
-            session.revoked_at = datetime.now(UTC)
-            await db.commit()
-    response.delete_cookie(COOKIE, path="/api")
+CurrentUser = Annotated[Profile, Depends(current_user)]
+
+
+@router.post("/login")
+async def login(data: Credentials, response: Response, auth: Auth) -> R[LoginResponse]:
+    """验证账号密码后返回用户资料和双令牌，禁止缓存包含凭据的响应。"""
+    profile, tokens = await auth.login(data)
+    response.headers["Cache-Control"] = "no-store"
+    result = LoginResponse(user=profile, **TokenResponse.from_pair(tokens).model_dump())
+    logger.info("登录成功 user_id=%s", profile.id)
+    return R[LoginResponse].success(data=result, datetime_format=DATETIME_FORMAT)
+
+
+@router.post("/refresh")
+async def refresh(response: Response, auth: Auth, token: BearerToken) -> R[TokenResponse]:
+    """使用请求头中的刷新令牌换取新双令牌，旧刷新令牌立即失效。"""
+    tokens = await auth.refresh(token)
+    response.headers["Cache-Control"] = "no-store"
+    logger.info("已轮换登录凭据")
+    return R[TokenResponse].success(data=TokenResponse.from_pair(tokens), datetime_format=DATETIME_FORMAT)
+
+
+@router.get("/me")
+async def me(user: CurrentUser) -> R[Profile]:
+    """返回当前登录用户的公开资料。"""
+    return R[Profile].success(data=user)
+
+
+@router.post("/logout")
+async def logout(auth: Auth, token: BearerToken) -> R[None]:
+    """通过访问令牌或刷新令牌撤销当前登录会话。"""
+    await auth.logout(token)
+    logger.info("已处理退出请求")
+    return R[None].success()

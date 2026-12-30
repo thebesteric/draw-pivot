@@ -1,6 +1,6 @@
 # Draw Pivot
 
-室内施工图工作台。当前已接通 FastAPI、Vue、PostgreSQL 自动初始化与会话登录。登录后进入项目列表占位页。CAD 适配器只提供模拟预检，无法处理真实 DWG。
+室内施工图工作台。后端已支持会话登录和项目管理。前端登录后进入项目列表占位页，项目管理可通过 API 文档试用。CAD 适配器只提供模拟预检，无法处理真实 DWG。
 
 [业务需求](docs/requirements.md) · [技术架构](docs/architecture.md) · [开发任务](docs/TODO.md)
 
@@ -14,7 +14,13 @@ npm --prefix frontend ci
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-将 PostgreSQL 服务的连接信息填入根目录 `.env`。首次使用时运行以下命令创建工作台账号。命令会先自动检查数据库并补齐表结构。
+将 PostgreSQL 服务的连接信息填入根目录 `.env`。首次配置时，运行以下命令为留空的 `JWT_SECRET_KEY` 生成独立随机密钥，已有密钥会保留。多实例部署时，同一环境的 API 实例需要使用相同密钥。
+
+```powershell
+uv run python -c "from pathlib import Path; import re, secrets; p = Path('.env'); data = p.read_bytes(); p.write_bytes(re.sub(rb'(?m)^JWT_SECRET_KEY=(?=\r?$)', b'JWT_SECRET_KEY=' + secrets.token_urlsafe(48).encode(), data))"
+```
+
+首次使用时运行以下命令创建工作台账号。命令会先自动检查数据库并补齐表结构。
 
 ```powershell
 uv run python -m backend.create_user designer
@@ -31,6 +37,36 @@ npm --prefix frontend run dev
 ```
 
 默认打开 [工作台](http://localhost:5173/)，使用创建的账号登录。还可查看 [API 文档](http://127.0.0.1:8000/docs) 和 [进程健康检查](http://127.0.0.1:8000/api/v1/health)。后端在数据库初始化成功后开始接受请求。
+
+## 试用项目管理 API
+
+启动服务后，打开 [Swagger UI](http://127.0.0.1:8000/docs)，调用 `POST /api/v1/auth/login` 提交用户名和密码。所有 JSON 接口都返回 `agile.web.R`。从登录响应的 `data` 中读取 `user`、`access_token`、`refresh_token` 和两个到期时间。
+
+1. 点击 **Authorize**，粘贴 `access_token` 原文。Swagger 会自动添加 `Bearer` 前缀。自行调用接口时使用请求头 `Authorization: Bearer <access_token>`。
+2. 访问令牌过期后，将 **Authorize** 中的值换成 `refresh_token`，调用 `POST /api/v1/auth/refresh`。成功返回 200 和新双令牌，旧刷新令牌立即失效。保存新刷新令牌，再切回新访问令牌。工作台会自动完成这些步骤。
+3. 使用任一当前有效令牌调用 `POST /api/v1/auth/logout` 撤销本次登录，成功返回 200，`succeed` 为 `true`，`data` 为 `null`。Swagger 的 **Logout** 只清除本地授权。
+
+下表省略统一前缀 `/api/v1`。
+
+| 接口 | 操作 |
+| --- | --- |
+| `POST /projects` | 提交 `{"name":"客厅改造"}`，保存响应中的 `data.id` 和 `data.version` |
+| `GET /projects?q=客厅&is_completed=false&page=1&page_size=20` | 按名称搜索自己的未完成项目。省略 `is_completed` 可查看全部可访问项目 |
+| `GET /projects/{id}` | 查看项目阶段、活动修订和未解决的问题 |
+| `PATCH /projects/{id}` | 用 `{"expected_version":1,"name":"客厅改造一期","is_completed":true}` 改名并标记完成。两个修改项可单独提交 |
+| `GET /projects/{id}/events` | 分页查看完成和重新打开的记录，包括操作人、操作时间和前后状态 |
+
+重新打开时将 `is_completed` 设为 `false`，`expected_version` 使用最新响应中的 `data.version`。如收到 HTTP 409 且 `data.code` 为 `PROJECT_VERSION_CONFLICT`，先重新读取项目，核对变更后再提交。未解决的问题和仍在处理的设计任务也会返回 409，详见[接口说明](docs/architecture.md)。
+
+## 响应与日志
+
+响应中的 `code` 和 `http_status` 与 HTTP 状态码一致，`succeed` 表示是否成功。工作台的 Axios 客户端统一提取成功响应的 `data`，错误响应保留原结构。健康检查返回示例为
+
+```json
+{"code":200,"message":"OK","data":{"status":"ok"},"http_status":200,"succeed":true,"track_id":null}
+```
+
+日志由 `agile.utils.LogHelper` 读取 [agile-logger.yaml](agile-logger.yaml) 配置。默认写入控制台和 `logs/draw-pivot.log`，错误另写入 `logs/draw-pivot_error.log`，按天轮转并保留 7 份历史文件。
 
 ## 数据库
 
@@ -62,10 +98,14 @@ SQLAlchemy 在插入时通过 `uuid_utils.compat.uuid7` 生成主键，调用 `a
 | `WEB_PORT` | Vite 开发端口，默认 `5173` |
 | `DB_HOST`、`DB_PORT`、`DB_NAME` | PostgreSQL 地址、端口和数据库名 |
 | `DB_USER`、`DB_PASSWORD` | 数据库账号和原始密码，含空格或 # 时可用单引号包裹 |
-| `SESSION_TTL_MINUTES` | 登录会话有效分钟数，默认 480 |
-| `COOKIE_SECURE` | 本地 HTTP 开发设为 `false`，HTTPS 部署设为 `true` |
+| `JWT_SECRET_KEY` | 必填的随机签名密钥，至少 32 个字符，生成方法见本地启动 |
+| `JWT_ALGORITHM` | 签名和验签算法，当前限定为 `HS256` |
+| `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | JWT 访问令牌有效分钟数，默认 15 |
+| `JWT_REFRESH_TOKEN_EXPIRE_MINUTES` | 单次登录的总有效分钟数，默认 480，刷新不会延长此期限 |
 
-Vite 开发服务器从根目录读取服务地址和端口，将 `/api` 代理到 FastAPI。浏览器通过同源 Cookie 维持会话。生产部署需要同源反向代理和前端路由回退到 `index.html`。
+Vite 开发服务器从根目录读取服务地址和端口，将 `/api` 代理到 FastAPI。工作台把访问令牌保存在内存中，刷新令牌放在当前标签页的 `sessionStorage` 中，刷新页面后自动恢复登录。切换到 Bearer 版本后需重新登录。生产部署应使用 HTTPS，反向代理需转发 `Authorization` 并避免记录凭据，前端路由应回退到 `index.html`。同源脚本可以读取刷新令牌，应严格防范跨站脚本注入。
+
+从旧版本升级时，将 `SESSION_TTL_MINUTES` 改为 `JWT_REFRESH_TOKEN_EXPIRE_MINUTES`，在 `.env` 新增一行 `JWT_SECRET_KEY=` 并按上方步骤生成密钥。重启后原会话需要重新登录，无需重建数据库。
 
 ## 验证
 
@@ -74,7 +114,7 @@ uv run pytest -q
 npm --prefix frontend run build
 ```
 
-默认跳过 PostgreSQL 集成测试。要验证并发初始化、项目外键和登录会话，请在单独的终端中将 `DB_*` 指向独立测试库。测试会自动补建数据库和表。
+默认跳过 PostgreSQL 集成测试。要验证并发初始化、项目权限、版本冲突和登录会话，请在单独的终端中将 `DB_*` 指向独立测试库。测试会自动补建数据库和表。项目接口测试使用独立的临时 schema，测试账号需有创建 schema 的权限。
 
 ```powershell
 $env:RUN_DB_TESTS = "1"

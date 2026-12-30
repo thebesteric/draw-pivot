@@ -64,6 +64,9 @@ draw-pivot/
 │   ├── create_user.py       命令行创建工作台账号
 │   ├── worker.py            长任务入口
 │   ├── api/                 登录、项目、资料、对话、任务、审阅、交付
+│   ├── schemas/             Pydantic 请求和响应模型
+│   ├── services/            登录、项目权限、业务规则与事务边界
+│   ├── repositories/        SQLAlchemy 查询、分页和写入
 │   ├── domain/              领域模型、单位、版本、证据
 │   ├── engine/
 │   │   ├── geometry/        坐标变换与几何算法
@@ -89,6 +92,8 @@ draw-pivot/
 │   └── TODO.md              开发任务与验收记录
 └── README.md
 ```
+
+登录和项目管理采用应用服务与仓储模式。API 层处理 Bearer 凭据、参数、依赖注入和 HTTP 响应，应用服务校验业务规则并决定何时提交事务，仓储封装数据库查询和写入。单次请求内，身份校验和项目服务复用同一个异步数据库会话，保证操作人和事务一致。账号创建命令也复用登录服务。
 
 领域模型不引用 FastAPI、LangChain 或具体 CAD SDK。设计引擎只接收已校验的领域对象，文件适配器负责与外部格式交换数据。更换 DWG 引擎或模型服务时，房间识别和标注规则保持不变。
 
@@ -271,18 +276,29 @@ LangGraph 管理主流程，LangChain 将模型结果约束为可验证字段。
 
 ### 5.1 身份与项目权限
 
-服务端校验用户名和密码并建立可撤销的会话，密码仅保留加盐哈希。退出时撤销会话，会话过期后重新登录。每次读取项目、附件、对话或产物时都要校验项目权限。页面行为与项目完成规则见[业务需求](requirements.md)第 3 章。
+服务端校验用户名和密码并建立可撤销的会话，密码仅保留加盐哈希。访问令牌使用 PyJWT 和 HS256 签发，默认有效 15 分钟。服务端验证签名、签发方、受众、时效和必要声明后，使用 `sub` 和 `sid` 查询用户及会话，确保停用账号和退出登录立即生效。每次读取项目、附件、对话或产物时仍需校验项目权限。页面行为与项目完成规则见[业务需求](requirements.md)第 3 章。
+
+客户端通过 `Authorization: Bearer <token>` 传递单个令牌。业务接口只接受访问令牌，刷新接口只接受刷新令牌，退出接口接受任一有效令牌。登录和刷新响应通过 JSON 返回双令牌和到期时间，并设置 `Cache-Control: no-store`。认证失败返回 401 和 `WWW-Authenticate: Bearer`。
+
+服务端只保存刷新令牌摘要。刷新时锁定会话行，替换旧摘要并签发新的访问令牌，首次登录起默认 8 小时的绝对截止时间保持不变。退出时撤销整条会话。前端访问令牌保存在内存中，随机刷新令牌保存在标签页的 `sessionStorage` 中。页面重载后先轮换凭据，再读取用户资料。业务请求收到 401 后，同一页面共享一次刷新，每个请求最多重试一次。刷新被拒绝时清除本地凭据并回到登录页。
+
+新项目默认私有，所有者取自登录会话。项目所有者和角色为 `editor` 的成员可改名、标记完成或重新打开，其他成员只读。响应的 `can_edit` 表示当前用户的修改权限。未登录返回 401，只读成员写入返回 403。非成员访问他人私有项目和访问不存在的项目均返回 404。列表查询先按权限限定结果，再筛选和分页。成员管理入口尚未开放。
 
 ### 5.2 首版 API 契约
 
-以下为拟实现接口。前端通过 `/api/v1` 访问服务端。所有资源按项目授权，客户端只传资源 ID，不传服务器绝对路径。
+前端通过 `/api/v1` 访问服务端。所有资源按项目授权，客户端只传资源 ID，不传服务器绝对路径。JSON 接口统一返回 `agile.web.R[T]`。顶层字段为 `code`、`message`、`data`、`http_status`、`succeed` 和 `track_id`。两个数字状态码与实际 HTTP 状态保持一致，表中列出的业务字段均在成功响应的 `data` 内。
 
 | 方法与路径 | 行为 |
 |---|---|
 | `GET /health` | 检查 API 服务是否运行，不访问数据库 |
-| `POST /auth/login`、`GET /auth/me`、`POST /auth/logout` | 用户名密码登录、获取当前用户、注销会话 |
-| `POST /projects`、`GET /projects`、`GET /projects/{id}` | 新建、列出、恢复项目，返回当前阶段、活动修订与未解决问题 |
-| `PATCH /projects/{id}` | 提交 `is_completed` 和预期版本，标记完成或重新打开。列表支持 `GET /projects?is_completed=false` 等筛选 |
+| `POST /auth/login` | 提交用户名和密码，返回 `user`、`token_type`、`access_token`、`refresh_token`、`access_expires_at` 和 `refresh_expires_at` |
+| `GET /auth/me`、`POST /auth/logout` | 获取当前用户、注销会话。注销成功返回 200，`data` 为 `null` |
+| `POST /auth/refresh` | 使用刷新令牌轮换两枚令牌，成功返回 200，响应字段与登录一致但不含 `user`。凭据无效或会话到期返回 401 |
+| `POST /projects` | 提交 `name`，去掉首尾空白后为 1 至 200 个字符。返回 201，初始版本为 1，阶段为 `awaiting_upload` |
+| `GET /projects` | 支持名称子串 `q`、完成标记 `is_completed`、`page` 和 `page_size`，按最近活动时间和项目 ID 倒序排列。每项含 `open_question_count` |
+| `GET /projects/{id}` | 返回项目、活动修订 ID、当前版本及 `open_questions`，读取项目不触发创建或状态变更 |
+| `PATCH /projects/{id}` | 必填 `expected_version`，并提交 `name`、`is_completed` 中的至少一项。实际发生修改时版本加一，更新最近活动时间 |
+| `GET /projects/{id}/events` | 分页列出标记完成和重新打开的事件，按时间和事件 ID 倒序。仅改名不会新增状态事件 |
 | `POST /projects/{id}/files`、`GET /projects/{id}/files` | 上传及列出项目文件，记录主图、文档、效果图或补件类型，返回文件 ID |
 | `GET /projects/{id}/files/{file_id}` | 校验归属后读取指定原图、补充文档或效果图 |
 | `POST /projects/{id}/messages`、`GET /projects/{id}/messages` | 发送及分页读取项目对话，消息可关联附件、问题、图纸位置与修订 |
@@ -296,9 +312,11 @@ LangGraph 管理主流程，LangChain 将模型结果约束为可验证字段。
 | `GET /revisions/{id}/sheets` | 获取有序图纸目录、状态、关联对象和预览文件 ID |
 | `GET /artifacts/{id}` | 经鉴权返回预览、报告、审阅稿、定稿 DWG 或 PDF |
 
+项目列表和事件列表返回 `items`、`total`、`page`、`page_size`。页码从 1 开始，默认每页 20 条，最多 100 条。更新时先锁定可访问的项目行，再校验版本。版本冲突返回 `PROJECT_VERSION_CONFLICT`。标记完成前检查所有未解决问题和处于 `queued`、`running`、`waiting_input` 的非 PDF 任务，分别返回 `PROJECT_HAS_OPEN_QUESTIONS` 或 `PROJECT_HAS_ACTIVE_JOBS`。三类冲突均返回 HTTP 409，整次更新不生效。完成标记与操作事件在同一事务中写入，阶段和活动修订保持不变。
+
 消息和补件按项目持久化后再触发处理。答复接口和聊天入口使用同一条消息记录，按客户端请求 ID 去重。修改、答复和定稿校验预期版本，已过期返回 HTTP 409。服务端负责检查当前阶段是否允许该操作，前端不能绕过评估直接要求生成成品。
 
-统一错误字段为 `code`、`message`、`step`、`object_ids`、`retryable`。例如单位未知时返回 `UNIT_UNCONFIRMED`，并提供确认入口。解析失败、权限不足和暂缺材料应分别处理。
+失败响应的 `succeed` 为 `false`，顶层 `message` 用于提示用户，`data` 中的 `code`、`step`、`object_ids`、`retryable` 分别标明业务错误码、失败步骤、相关对象与重试建议。例如单位未知时 `data.code` 为 `UNIT_UNCONFIRMED`，客户端可提供确认入口。解析失败、权限不足和暂缺材料应分别处理。
 
 创建修订后，后台自动执行 `inspect` 和 `extract`，前端轮询返回的任务 ID，通过 `artifact_id` 读取第 3.4 节的报告。预检作业成功仍可能存在阻止设计的问题。未选区时默认预览模型空间，用户可在预览中框选范围和标定单位。
 

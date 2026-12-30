@@ -22,6 +22,8 @@ from uuid_utils.compat import uuid7
 
 
 class Base(DeclarativeBase):
+    """统一 ORM 元数据和带时区的日期时间类型映射。"""
+
     type_annotation_map: ClassVar = {datetime: DateTime(timezone=True)}
 
 
@@ -36,9 +38,7 @@ class BaseEntity(Base):
         sort_order=-100,
         comment="记录唯一编号（UUIDv7）",
     )
-    created_at: Mapped[datetime] = mapped_column(
-        server_default=func.now(), comment="记录创建时间"
-    )
+    created_at: Mapped[datetime] = mapped_column(server_default=func.now(), comment="记录创建时间")
     created_by: Mapped[str | None] = mapped_column(String(64), comment="记录创建人")
     updated_at: Mapped[datetime] = mapped_column(
         server_default=func.now(), onupdate=func.now(), comment="记录最近一次写入时间"
@@ -47,35 +47,31 @@ class BaseEntity(Base):
 
 
 class User(BaseEntity):
+    """保存工作台账号、密码哈希和启用状态。"""
+
     __tablename__ = "s_users"
     __table_args__: ClassVar = {"comment": "工作台用户账号"}
 
-    username: Mapped[str] = mapped_column(
-        String(64), unique=True, comment="唯一登录用户名"
-    )
-    password_hash: Mapped[str] = mapped_column(
-        String(256), comment="加盐后的密码哈希值"
-    )
+    username: Mapped[str] = mapped_column(String(64), unique=True, comment="唯一登录用户名")
+    password_hash: Mapped[str] = mapped_column(String(256), comment="加盐后的密码哈希值")
     is_active: Mapped[bool] = mapped_column(default=True, comment="账号是否允许登录")
 
 
 class Session(BaseEntity):
+    """保存刷新令牌摘要和会话的绝对到期时间，支持退出后立即撤销访问。"""
+
     __tablename__ = "s_sessions"
     __table_args__: ClassVar = {"comment": "用户登录会话"}
 
-    token_hash: Mapped[str] = mapped_column(
-        String(64), unique=True, comment="会话令牌的 SHA-256 摘要"
-    )
-    user_id: Mapped[UUID] = mapped_column(
-        ForeignKey("s_users.id"), index=True, comment="登录用户编号"
-    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, comment="当前刷新令牌的 SHA-256 摘要")
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), index=True, comment="登录用户编号")
     expires_at: Mapped[datetime] = mapped_column(comment="会话到期时间")
-    revoked_at: Mapped[datetime | None] = mapped_column(
-        comment="会话撤销时间，空值表示尚未撤销"
-    )
+    revoked_at: Mapped[datetime | None] = mapped_column(comment="会话撤销时间，空值表示尚未撤销")
 
 
 class Project(BaseEntity):
+    """记录项目所有者、设计阶段、当前修订及独立的完成标记。"""
+
     __tablename__ = "b_projects"
     __table_args__ = (
         ForeignKeyConstraint(
@@ -88,19 +84,11 @@ class Project(BaseEntity):
     )
 
     name: Mapped[str] = mapped_column(String(200), comment="项目名称")
-    owner_id: Mapped[UUID] = mapped_column(
-        ForeignKey("s_users.id"), index=True, comment="项目所有者的用户编号"
-    )
-    stage: Mapped[str] = mapped_column(
-        String(32), server_default="awaiting_upload", comment="当前设计工作流阶段"
-    )
+    owner_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), index=True, comment="项目所有者的用户编号")
+    stage: Mapped[str] = mapped_column(String(32), server_default="awaiting_upload", comment="当前设计工作流阶段")
     active_revision_id: Mapped[UUID | None] = mapped_column(comment="当前活动修订编号")
-    is_completed: Mapped[bool] = mapped_column(
-        server_default="false", comment="设计师是否已标记项目完成"
-    )
-    version: Mapped[int] = mapped_column(
-        server_default="1", comment="并发修改校验使用的项目版本号"
-    )
+    is_completed: Mapped[bool] = mapped_column(server_default="false", comment="设计师是否已标记项目完成")
+    version: Mapped[int] = mapped_column(server_default="1", comment="并发修改校验使用的项目版本号")
     last_activity_at: Mapped[datetime] = mapped_column(
         server_default=func.now(),
         index=True,
@@ -109,18 +97,16 @@ class Project(BaseEntity):
 
 
 class ProjectMember(BaseEntity):
+    """关联用户与参与的项目，并记录其项目内角色。"""
+
     __tablename__ = "r_project_members"
     __table_args__ = (
         UniqueConstraint("project_id", "user_id"),
         {"comment": "项目成员及权限"},
     )
 
-    project_id: Mapped[UUID] = mapped_column(
-        ForeignKey("b_projects.id"), comment="所属项目编号"
-    )
-    user_id: Mapped[UUID] = mapped_column(
-        ForeignKey("s_users.id"), index=True, comment="成员的用户编号"
-    )
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("b_projects.id"), comment="所属项目编号")
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), index=True, comment="成员的用户编号")
     role: Mapped[str] = mapped_column(String(32), comment="成员在项目中的权限角色")
 
 
@@ -129,18 +115,17 @@ class ProjectRecord(BaseEntity):
 
     __abstract__ = True
 
-    project_id: Mapped[UUID] = mapped_column(
-        ForeignKey("b_projects.id"), comment="所属项目编号"
-    )
+    project_id: Mapped[UUID] = mapped_column(ForeignKey("b_projects.id"), comment="所属项目编号")
 
 
 def _project_fk(column: str, table: str) -> ForeignKeyConstraint:
-    return ForeignKeyConstraint(
-        ["project_id", column], [f"{table}.project_id", f"{table}.id"]
-    )
+    """将项目编号与目标记录编号组成外键，限制引用范围为同一项目。"""
+    return ForeignKeyConstraint(["project_id", column], [f"{table}.project_id", f"{table}.id"])
 
 
 class ProjectEvent(ProjectRecord):
+    """记录项目完成标记变更前后的值，操作人由审计字段提供。"""
+
     __tablename__ = "l_project_events"
     __table_args__ = (
         Index("ix_l_project_events_history", "project_id", "created_at"),
@@ -152,14 +137,16 @@ class ProjectEvent(ProjectRecord):
 
 
 class StoredFile:
-    storage_key: Mapped[str] = mapped_column(
-        Text, unique=True, comment="文件在存储服务中的唯一定位键"
-    )
+    """为项目资料和交付产物提供存储定位、内容摘要及大小字段。"""
+
+    storage_key: Mapped[str] = mapped_column(Text, unique=True, comment="文件在存储服务中的唯一定位键")
     sha256: Mapped[str] = mapped_column(String(64), comment="文件内容的 SHA-256 摘要")
     size_bytes: Mapped[int] = mapped_column(BigInteger, comment="文件大小，单位为字节")
 
 
 class ProjectFile(StoredFile, ProjectRecord):
+    """记录用户提交的项目资料及其文件元数据。"""
+
     __tablename__ = "b_project_files"
     __table_args__ = (
         UniqueConstraint("project_id", "id"),
@@ -167,12 +154,12 @@ class ProjectFile(StoredFile, ProjectRecord):
     )
 
     original_name: Mapped[str] = mapped_column(Text, comment="上传时的原始文件名")
-    category: Mapped[str] = mapped_column(
-        String(32), comment="资料类别，如主图、文档、效果图或补件"
-    )
+    category: Mapped[str] = mapped_column(String(32), comment="资料类别，如主图、文档、效果图或补件")
 
 
 class Revision(ProjectRecord):
+    """保存项目某一修订的设计信息，供问题、任务和产物引用。"""
+
     __tablename__ = "b_revisions"
     __table_args__ = (
         UniqueConstraint("project_id", "id"),
@@ -186,29 +173,19 @@ class Revision(ProjectRecord):
         {"comment": "项目设计修订及定稿记录"},
     )
 
-    parent_id: Mapped[UUID | None] = mapped_column(
-        comment="本次修改基于的父修订编号，首版为空"
-    )
-    template_version: Mapped[str] = mapped_column(
-        String(64), comment="企业制图模板版本"
-    )
+    parent_id: Mapped[UUID | None] = mapped_column(comment="本次修改基于的父修订编号，首版为空")
+    template_version: Mapped[str] = mapped_column(String(64), comment="企业制图模板版本")
     rules_version: Mapped[str] = mapped_column(String(64), comment="设计与制图规则版本")
     scope: Mapped[dict] = mapped_column(JSONB, comment="本次修订的处理区域和目标图种")
-    assessment: Mapped[str | None] = mapped_column(
-        String(32), comment="资料充分性评估结论"
-    )
-    final_artifact_id: Mapped[UUID | None] = mapped_column(
-        comment="经设计师确认的定稿成果编号"
-    )
-    confirmed_by: Mapped[UUID | None] = mapped_column(
-        ForeignKey("s_users.id"), comment="确认定稿的用户编号"
-    )
-    confirmed_at: Mapped[datetime | None] = mapped_column(
-        comment="设计师确认定稿的时间"
-    )
+    assessment: Mapped[str | None] = mapped_column(String(32), comment="资料充分性评估结论")
+    final_artifact_id: Mapped[UUID | None] = mapped_column(comment="经设计师确认的定稿成果编号")
+    confirmed_by: Mapped[UUID | None] = mapped_column(ForeignKey("s_users.id"), comment="确认定稿的用户编号")
+    confirmed_at: Mapped[datetime | None] = mapped_column(comment="设计师确认定稿的时间")
 
 
 class RevisionFile(BaseEntity):
+    """关联修订与输入资料，限制每个修订最多使用一张主图。"""
+
     __tablename__ = "r_revision_files"
     __table_args__ = (
         UniqueConstraint("revision_id", "file_id"),
@@ -226,12 +203,12 @@ class RevisionFile(BaseEntity):
     project_id: Mapped[UUID] = mapped_column(comment="所属项目编号")
     revision_id: Mapped[UUID] = mapped_column(comment="采用该文件的修订编号")
     file_id: Mapped[UUID] = mapped_column(comment="项目文件编号")
-    is_main_dwg: Mapped[bool] = mapped_column(
-        server_default="false", comment="是否为本次修订的主 DWG 底图"
-    )
+    is_main_dwg: Mapped[bool] = mapped_column(server_default="false", comment="是否为本次修订的主 DWG 底图")
 
 
 class Question(ProjectRecord):
+    """记录特定修订中需要设计师确认或补件的问题。"""
+
     __tablename__ = "b_questions"
     __table_args__ = (
         UniqueConstraint("project_id", "id"),
@@ -241,18 +218,14 @@ class Question(ProjectRecord):
 
     revision_id: Mapped[UUID] = mapped_column(comment="提出问题时的修订编号")
     prompt: Mapped[str] = mapped_column(Text, comment="展示给设计师的问题及补充要求")
-    evidence: Mapped[dict | None] = mapped_column(
-        JSONB, comment="问题依据及关联的图纸或资料位置"
-    )
-    is_blocking: Mapped[bool] = mapped_column(
-        server_default="true", comment="问题未解决时是否阻止流程继续"
-    )
-    resolved_at: Mapped[datetime | None] = mapped_column(
-        comment="问题解决时间，空值表示尚未解决"
-    )
+    evidence: Mapped[dict | None] = mapped_column(JSONB, comment="问题依据及关联的图纸或资料位置")
+    is_blocking: Mapped[bool] = mapped_column(server_default="true", comment="问题未解决时是否阻止流程继续")
+    resolved_at: Mapped[datetime | None] = mapped_column(comment="问题解决时间，空值表示尚未解决")
 
 
 class Message(ProjectRecord):
+    """保存项目对话内容及其与问题的关联。"""
+
     __tablename__ = "b_messages"
     __table_args__ = (
         UniqueConstraint("project_id", "id"),
@@ -267,14 +240,14 @@ class Message(ProjectRecord):
     )
     sender_role: Mapped[str] = mapped_column(String(32), comment="消息发送者的角色")
     content: Mapped[str] = mapped_column(Text, comment="消息正文")
-    client_request_id: Mapped[str | None] = mapped_column(
-        String(128), comment="用于项目内消息去重的客户端请求编号"
-    )
+    client_request_id: Mapped[str | None] = mapped_column(String(128), comment="用于项目内消息去重的客户端请求编号")
     revision_id: Mapped[UUID | None] = mapped_column(comment="消息关联的修订编号")
     question_id: Mapped[UUID | None] = mapped_column(comment="消息关联的待确认问题编号")
 
 
 class MessageFile(BaseEntity):
+    """关联同一项目中的对话消息和附件。"""
+
     __tablename__ = "r_message_files"
     __table_args__ = (
         UniqueConstraint("message_id", "file_id"),
@@ -289,6 +262,8 @@ class MessageFile(BaseEntity):
 
 
 class Decision(ProjectRecord):
+    """关联待确认问题与设计师的答复，保留决策依据。"""
+
     __tablename__ = "b_decisions"
     __table_args__ = (
         _project_fk("question_id", "b_questions"),
@@ -298,13 +273,13 @@ class Decision(ProjectRecord):
 
     question_id: Mapped[UUID] = mapped_column(comment="被答复的问题编号")
     answer_message_id: Mapped[UUID] = mapped_column(comment="记录本次答复的消息编号")
-    decided_by: Mapped[UUID] = mapped_column(
-        ForeignKey("s_users.id"), comment="作出决定的用户编号"
-    )
+    decided_by: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), comment="作出决定的用户编号")
     result: Mapped[dict] = mapped_column(JSONB, comment="确认的取值、基准及处理意见")
 
 
 class Job(ProjectRecord):
+    """保存设计、绘图及导出任务的执行状态和调度信息。"""
+
     __tablename__ = "s_jobs"
     __table_args__ = (
         UniqueConstraint("project_id", "idempotency_key"),
@@ -315,26 +290,18 @@ class Job(ProjectRecord):
 
     revision_id: Mapped[UUID] = mapped_column(comment="任务所属的修订编号")
     kind: Mapped[str] = mapped_column(String(32), comment="任务类型")
-    status: Mapped[str] = mapped_column(
-        String(32), server_default="queued", comment="任务当前执行状态"
-    )
+    status: Mapped[str] = mapped_column(String(32), server_default="queued", comment="任务当前执行状态")
     step: Mapped[str | None] = mapped_column(String(64), comment="当前执行的工作流步骤")
-    idempotency_key: Mapped[str] = mapped_column(
-        String(128), comment="防止项目内重复执行同一任务的幂等键"
-    )
-    lease_until: Mapped[datetime | None] = mapped_column(
-        comment="后台进程领取任务后的租约到期时间"
-    )
-    retry_count: Mapped[int] = mapped_column(
-        server_default="0", comment="任务已重试的次数"
-    )
-    thread_id: Mapped[str | None] = mapped_column(
-        String(128), comment="用于恢复工作流检查点的线程编号"
-    )
+    idempotency_key: Mapped[str] = mapped_column(String(128), comment="防止项目内重复执行同一任务的幂等键")
+    lease_until: Mapped[datetime | None] = mapped_column(comment="后台进程领取任务后的租约到期时间")
+    retry_count: Mapped[int] = mapped_column(server_default="0", comment="任务已重试的次数")
+    thread_id: Mapped[str | None] = mapped_column(String(128), comment="用于恢复工作流检查点的线程编号")
     error: Mapped[str | None] = mapped_column(Text, comment="最近一次任务失败的原因")
 
 
 class Artifact(StoredFile, ProjectRecord):
+    """记录修订对应的输出文件及其存储信息。"""
+
     __tablename__ = "b_artifacts"
     __table_args__ = (
         UniqueConstraint("project_id", "revision_id", "id"),
@@ -344,12 +311,6 @@ class Artifact(StoredFile, ProjectRecord):
     )
 
     revision_id: Mapped[UUID] = mapped_column(comment="生成该成果的修订编号")
-    kind: Mapped[str] = mapped_column(
-        String(32), comment="成果类型，如预览、检查报告、DWG 或 PDF"
-    )
-    source_file_id: Mapped[UUID | None] = mapped_column(
-        comment="生成成果所依据的项目文件编号"
-    )
-    manifest: Mapped[dict | None] = mapped_column(
-        JSONB, comment="图纸清单、引擎版本及成果来源信息"
-    )
+    kind: Mapped[str] = mapped_column(String(32), comment="成果类型，如预览、检查报告、DWG 或 PDF")
+    source_file_id: Mapped[UUID | None] = mapped_column(comment="生成成果所依据的项目文件编号")
+    manifest: Mapped[dict | None] = mapped_column(JSONB, comment="图纸清单、引擎版本及成果来源信息")

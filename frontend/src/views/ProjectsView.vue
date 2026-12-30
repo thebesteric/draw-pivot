@@ -10,6 +10,7 @@ const auth = useAuth()
 const router = useRouter()
 const error = ref('')
 
+/** 退出成功后返回登录页，失败时保留当前页面并显示提示。 */
 async function logout() {
   try {
     await auth.logout()

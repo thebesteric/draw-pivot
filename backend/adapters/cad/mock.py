@@ -7,6 +7,7 @@ class MockCadAdapter(CadAdapter):
     """仅返回固定开发样例，不访问真实文件。"""
 
     def inspect(self, source: str) -> InspectionReport:
+        """返回包含单位待确认问题的固定预检结果，供开发时验证阻断流程。"""
         return InspectionReport(
             source_id=source,
             adapter="mock",

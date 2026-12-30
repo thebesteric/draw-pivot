@@ -39,6 +39,7 @@ from backend.storage.sync import init_db_schema, sync_tables
 
 
 def test_schema_registry():
+    """核对已注册的 ORM 表及关键关系约束。"""
     assert set(Base.metadata.tables) == {
         "s_users",
         "s_sessions",
@@ -55,12 +56,11 @@ def test_schema_registry():
         "s_jobs",
         "b_artifacts",
     }
-    assert {m.local_table for m in Base.registry.mappers} == set(
-        Base.metadata.tables.values()
-    )
+    assert {m.local_table for m in Base.registry.mappers} == set(Base.metadata.tables.values())
 
 
 def test_project_audit_and_business_fields():
+    """验证项目业务字段与通用审计字段的职责划分。"""
     assert "uploaded_by" not in ProjectFile.__table__.c
     assert "actor_id" not in ProjectEvent.__table__.c
     assert Project.__table__.c.last_activity_at.onupdate is None
@@ -70,14 +70,11 @@ def test_project_audit_and_business_fields():
         ("b_decisions", "decided_by"),
         ("b_revisions", "confirmed_by"),
     ):
-        assert (
-            Base.metadata.tables[table]
-            .c[field]
-            .references(Base.metadata.tables["s_users"].c.id)
-        )
+        assert Base.metadata.tables[table].c[field].references(Base.metadata.tables["s_users"].c.id)
 
 
 def test_entity_audit_fields_and_chinese_comments():
+    """检查各表的通用字段及中文表注释和列注释。"""
     chinese = re.compile(r"[\u4e00-\u9fff]")
     for mapper in Base.registry.mappers:
         assert issubclass(mapper.class_, BaseEntity)
@@ -98,6 +95,7 @@ def test_entity_audit_fields_and_chinese_comments():
 
 
 def check_database_comments(connection):
+    """比对数据库中实际保存的表和列注释与 ORM 定义。"""
     inspector = inspect(connection)
     tables = inspector.get_multi_table_comment()
     columns = inspector.get_multi_columns()
@@ -139,14 +137,14 @@ BUSINESS_KEYS = {
 }
 
 
-@pytest.mark.skipif(
-    os.getenv("RUN_DB_TESTS") != "1", reason="需要独立的 PostgreSQL 测试库"
-)
+@pytest.mark.skipif(os.getenv("RUN_DB_TESTS") != "1", reason="需要独立的 PostgreSQL 测试库")
 def test_add_columns_and_reject_unsafe_change():
+    """验证同步过程能补列并拒绝不安全的结构变更。"""
     asyncio.run(check_columns())
 
 
 async def check_columns():
+    """在独立数据库连接中执行表结构变更测试。"""
     engine = create_engine(get_settings())
     try:
         await init_db_schema(engine)
@@ -158,6 +156,7 @@ async def check_columns():
 
 
 def exercise_sync(conn):
+    """构造已有数据的临时表，检查安全回填、结构冲突及失败回滚。"""
     name = "sync_" + uuid4().hex
     # ORM 检查应拒绝不兼容的主键类型，保留原表。
     incompatible = MetaData()
@@ -170,9 +169,7 @@ def exercise_sync(conn):
         savepoint.rollback()
 
     conn.exec_driver_sql(f"CREATE TABLE {name} (id UUID PRIMARY KEY, legacy TEXT)")
-    conn.exec_driver_sql(
-        f"INSERT INTO {name} (id, legacy) VALUES ($1, 'keep')", (uuid7(),)
-    )
+    conn.exec_driver_sql(f"INSERT INTO {name} (id, legacy) VALUES ($1, 'keep')", (uuid7(),))
     metadata = MetaData()
     parent = Table(name + "_parent", metadata, Column("id", Uuid, primary_key=True))
     sample = Table(
@@ -201,25 +198,24 @@ def exercise_sync(conn):
 
 
 def test_bad_password_does_not_trigger_creation(monkeypatch):
+    """验证认证失败不会触发自动建库。"""
     engine = create_engine(get_settings())
     maintenance = AsyncMock()
     monkeypatch.setattr(sync, "_create_database", maintenance)
-    monkeypatch.setattr(
-        type(engine), "connect", AsyncMock(side_effect=asyncpg.InvalidPasswordError())
-    )
+    monkeypatch.setattr(type(engine), "connect", AsyncMock(side_effect=asyncpg.InvalidPasswordError()))
     with pytest.raises(asyncpg.InvalidPasswordError):
         asyncio.run(init_db_schema(engine))
     maintenance.assert_not_awaited()
 
 
-@pytest.mark.skipif(
-    os.getenv("RUN_DB_TESTS") != "1", reason="需要独立的 PostgreSQL 测试库"
-)
+@pytest.mark.skipif(os.getenv("RUN_DB_TESTS") != "1", reason="需要独立的 PostgreSQL 测试库")
 def test_schema_integration():
+    """验证数据库并发初始化及表结构约束。"""
     asyncio.run(check_schema())
 
 
 async def check_schema():
+    """在真实数据库上核对建表结果、主键生成和项目引用约束。"""
     engine = create_engine(get_settings())
     try:
         await asyncio.gather(init_db_schema(engine), init_db_schema(engine))
@@ -251,24 +247,14 @@ async def check_schema():
             await db.flush()
             await db.refresh(first)
             assert (first.created_by, first.updated_by) == (user.username, "agent")
-            project_id = await db.scalar(
-                insert(Project).values(name="C", owner_id=user.id).returning(Project.id)
-            )
+            project_id = await db.scalar(insert(Project).values(name="C", owner_id=user.id).returning(Project.id))
             assert project_id.version == 7
             db.info.pop("audit_actor")
-            await db.execute(
-                update(Project).where(Project.id == project_id).values(name="C2")
-            )
-            actors = await db.execute(
-                select(Project.created_by, Project.updated_by).where(
-                    Project.id == project_id
-                )
-            )
+            await db.execute(update(Project).where(Project.id == project_id).values(name="C2"))
+            actors = await db.execute(select(Project.created_by, Project.updated_by).where(Project.id == project_id))
             assert actors.one() == ("agent", "system")
 
-            revision = Revision(
-                project_id=first.id, template_version="1", rules_version="1", scope={}
-            )
+            revision = Revision(project_id=first.id, template_version="1", rules_version="1", scope={})
             file = ProjectFile(
                 project_id=second.id,
                 original_name="a.dwg",
@@ -278,9 +264,7 @@ async def check_schema():
                 size_bytes=1,
             )
             db.info["audit_actor"] = user.username
-            event = ProjectEvent(
-                project_id=second.id, was_completed=False, is_completed=True
-            )
+            event = ProjectEvent(project_id=second.id, was_completed=False, is_completed=True)
             db.add_all([revision, file, event])
             await db.flush()
             await db.refresh(file)
@@ -288,11 +272,7 @@ async def check_schema():
             assert file.created_by == event.created_by == user.username
             first.active_revision_id = revision.id
             await db.flush()
-            db.add(
-                RevisionFile(
-                    project_id=first.id, revision_id=revision.id, file_id=file.id
-                )
-            )
+            db.add(RevisionFile(project_id=first.id, revision_id=revision.id, file_id=file.id))
             with pytest.raises(IntegrityError) as error:
                 await db.flush()
             assert error.value.orig.sqlstate == "23503"
