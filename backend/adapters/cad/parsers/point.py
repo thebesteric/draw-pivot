@@ -18,7 +18,7 @@ class PointParser:
         header = obj.doc.header
         mode = header.get("$PDMODE", 0)
         if mode == 1:
-            ctx.diagnostics.ignored["HIDDEN_POINT"] += 1
+            ctx.diagnostics.summary.ignored["HIDDEN_POINT"] += 1
             return None
         if mode == 0:
             p = obj.dxf.location
@@ -27,6 +27,6 @@ class PointParser:
         if size <= 0:
             # 相对视口尺寸没有固定世界长度，使用图纸初始视图高度估算。
             size = header.get("$VIEWSIZE", 100) * ((abs(size) or 5) / 100)
-            ctx.diagnostics.approximate["RELATIVE_POINT_SIZE"] += 1
+            ctx.diagnostics.approximate("RELATIVE_POINT_SIZE")
         paths = (make_path(part) for part in virtual_entities(obj, pdsize=size, pdmode=mode))
         return path_geometry(to_multi_path(paths), ctx)

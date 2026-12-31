@@ -54,6 +54,7 @@ class FontStyle(BaseModel, frozen=True):
     width: float = Field(gt=0, allow_inf_nan=False, description="文字宽度比例")
     bold: bool = Field(description="文字样式是否加粗")
     italic: bool = Field(description="文字样式是否为斜体")
+    vertical: bool = Field(default=False, description="是否按竖向字列近似排版，独立于图元旋转角度")
 
 
 class LineLabel(BaseModel, frozen=True):
@@ -107,11 +108,25 @@ class Issue(BaseModel):
     blocks: list[str] = Field(description="问题解决前禁止执行的操作列表")
 
 
+class DiagnosticObject(BaseModel):
+    """单次解析异常或降级的对象来源，路径仅在同一份解析快照内有效。"""
+
+    category: Literal["failed", "approximate"] = Field(description="问题类别，分别表示未显示和近似显示")
+    reason: str = Field(description="可按原因分组的诊断代码")
+    handle: str = Field(description="模型空间顶层句柄，缺失时使用遍历编号")
+    path: str = Field(description="包含块实例路径的对象编号，定位图元时等于预览图元编号")
+    layers: tuple[str, ...] = Field(description="首项为实际图层，后续为影响可见性的上级图层")
+    kind: str = Field(description="问题对象的原始类型")
+    location: Literal["entity", "bounds", "source"] = Field(description="定位方式，分别为图元、可信范围和仅来源")
+    bounds: Bounds | None = Field(default=None, description="仅范围定位时提供的世界坐标包围盒")
+
+
 class InspectionReport(BaseModel):
     """汇总源图元数据、图元统计、外部依赖及预检问题。"""
 
     schema_version: Literal[1] = Field(default=1, description="预检报告的数据结构版本号")
     source_id: str = Field(description="接受预检的源图文件编号")
+    source_sha256: str | None = Field(default=None, description="已核验的原件版本摘要，直接读取交换文件时为空")
     adapter: str = Field(description="执行预检的 CAD 适配器名称")
     dwg_version: str | None = Field(description="源图的 DWG 文件格式版本，无法识别时为空")
     source_unit: str | None = Field(description="源图使用的长度单位，尚未确认时为空")
@@ -129,6 +144,8 @@ class InspectionReport(BaseModel):
     )
     failed_counts: dict[str, int] = Field(default_factory=dict, description="按对象类型统计的未能解析次数")
     approximate_counts: dict[str, int] = Field(default_factory=dict, description="按原因统计的降级显示次数")
+    objects: list[DiagnosticObject] = Field(default_factory=list, description="限量保留的诊断对象，与报告共用原件版本")
+    omitted_counts: dict[str, int] = Field(default_factory=dict, description="按问题类别统计超过明细上限的次数")
     issues: list[Issue] = Field(description="预检发现的问题列表，未发现问题时返回空列表")
 
 

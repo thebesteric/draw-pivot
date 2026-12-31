@@ -5,6 +5,7 @@ from http import HTTPStatus
 import uvicorn
 from agile.utils import LogHelper
 from agile.web import R
+from anyio import to_thread
 from asyncpg import PostgresError
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +28,7 @@ from backend.services.errors import (
     UploadTooLarge,
 )
 from backend.services.font_service import initialize_fonts
+from backend.services.preview_cache import PreviewCache
 from backend.services.rbac_service import initialize_resources
 from backend.storage.database import create_engine
 from backend.storage.sync import init_db_schema
@@ -43,6 +45,9 @@ async def lifespan(app: FastAPI):
         logger.info("开始检查数据库及表结构")
         await init_db_schema(engine)
         app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
+        app.state.preview_cache = PreviewCache(settings)
+        if settings.cad_cache_enabled:
+            await to_thread.run_sync(app.state.preview_cache.disk.cleanup)
         async with app.state.sessions() as db:
             await initialize_resources(db)
             await initialize_fonts(db, settings)
@@ -83,13 +88,30 @@ _SERVICE_MESSAGES = {
     "RESOURCE_NOT_FOUND": "资源不存在",
     "RESOURCE_EXISTS": "资源名称或同类型资源标识已存在",
     "ROLE_EXISTS": "角色名称已存在",
-    "PROJECT_COMPLETED": "请先重新打开项目，再上传资料或发送消息",
+    "PROJECT_COMPLETED": "项目已完成，请先重新打开项目再编辑",
+    "ROOM_MAIN": "请在主图 DWG 中识别房间",
+    "ROOM_NOT_FOUND": "房间不存在或已删除，请刷新房间列表",
+    "SCOPE_NOT_FOUND": "分组不存在或已删除，请刷新房间列表",
+    "SCOPE_CONFLICT": "分组已更新，请刷新房间列表后重试",
+    "SCOPE_EXISTS": "同一楼层、区域和方案的分组已存在",
+    "SCOPE_IN_USE": "请先转移或删除分组内的房间",
+    "SCOPE_SCALE": "该分组的标定比例不同，请使用分组基准或新建分组",
+    "SCOPE_OVERLAP": "变更后会与同层同方案的其他房间重叠，请先逐个调整房间分组",
+    "ROOM_STALE": "主图已更新，请在最新主图中重新框选",
+    "ROOM_CONFLICT": "房间已被其他人修改，请重新载入已确认版本后再校正",
+    "ROOM_TOO_DENSE": "选区内线段或符号过多，请缩小到单个房间",
+    "ROOM_CALIBRATION": "标定直线无效，请重新选择一条已知长度的直线",
+    "ROOM_UNIT": "请先确认源图单位或标定直线",
+    "ROOM_NAME": "请填写房间名称",
+    "ROOM_BOUNDARY": "请检查房间边界是否闭合、越界、自交或存在重复顶点",
+    "ROOM_OPENING": "洞口需要在同一条边内，起点小于终点且不能重叠",
     "FILE_TOO_LARGE": "文件超过单个文件的大小上限",
     "INVALID_FILE": "文件名、文件格式或资料类别不匹配，请检查后重试",
     "EMPTY_FILE": "不能上传空文件",
     "FILE_NOT_FOUND": "项目中未找到该文件",
     "CAD_FORMAT": "仅支持预览 DWG 图纸",
     "FONT_INVALID": "字体名称、格式或字形数据无效，请检查字体文件",
+    "PROJECT_FONT_QUOTA": "项目字体库容量不足，请移除不再使用的项目字体",
     "FONT_QUOTA": "个人字体库容量不足，请删除不再需要的字体",
     "FONT_BLOCKED": "该字体已被管理员全局停用",
     "FONT_ACCESS": "当前账号无权执行字体操作",

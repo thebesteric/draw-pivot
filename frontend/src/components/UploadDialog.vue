@@ -6,6 +6,7 @@ import { errorMessage } from '../api'
 import { uploadFile } from '../api/workspace'
 import { categories, type Category, type ProjectFile } from '../types/workspace'
 import { fileSize, fileTypes } from '../utils/files'
+import MaterialHint from './MaterialHint.vue'
 
 const props = defineProps<{ projectId: string; category: Category; attach: boolean }>()
 const emit = defineEmits<{ close: []; saved: [file: ProjectFile] }>()
@@ -59,7 +60,10 @@ async function submit() {
     width="min(470px, 94vw)" align-center :close-on-click-modal="false" :close-on-press-escape="!pending"
     :show-close="!pending" @close="emit('close')">
     <form @submit.prevent="submit">
-      <label for="category">资料类别</label>
+      <div class="category-label">
+        <label for="category">资料类别</label>
+        <MaterialHint :category="category" />
+      </div>
       <select id="category" v-model="category" class="field-control" :disabled="pending" @change="file = undefined; error = ''">
         <option v-for="(label, key) in categories" :key="key" :value="key">{{ label }}</option>
       </select>

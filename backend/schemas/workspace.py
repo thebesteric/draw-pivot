@@ -3,7 +3,15 @@ from typing import Literal, Self
 
 from pydantic import UUID7, BaseModel, ConfigDict, Field, model_validator
 
+from backend.schemas.project import Pagination
+
 FileCategory = Literal["main_dwg", "document", "render", "supplement"]
+
+
+class ProjectFileQuery(Pagination):
+    """按资料用途筛选项目原件，分页仅作用于筛选结果。"""
+
+    category: FileCategory | None = Field(default=None, description="资料类别，省略时返回项目全部类别的原件")
 
 
 class ProjectFileView(BaseModel):
@@ -12,7 +20,7 @@ class ProjectFileView(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: UUID7 = Field(description="每次上传单独生成的项目文件编号")
     original_name: str = Field(description="上传时的原始文件名")
-    category: FileCategory = Field(description="资料类型，分别为主图、文档、效果图或补件")
+    category: FileCategory = Field(description="资料类型，分别为主图、文档、效果图或补充资料")
     size_bytes: int = Field(description="原件大小，单位为字节")
     sha256: str = Field(description="原件内容的 SHA-256 摘要")
     created_by: str | None = Field(description="上传人用户名")

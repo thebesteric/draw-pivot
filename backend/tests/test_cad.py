@@ -11,7 +11,7 @@ import pytest
 
 from backend.adapters.cad.adapter import LibreDwgAdapter
 from backend.adapters.cad.reader import DwgReader, converter
-from backend.core.config import Settings
+from backend.core.config import Settings, get_settings
 from backend.domain.cad import Bounds
 from backend.services.errors import Conflict, InvalidMaterial, StorageUnavailable
 from backend.tests.test_projects import PROJECTS, project_api, requires_db
@@ -44,6 +44,7 @@ def test_dwg(reader, name, unit):
     result = reader.read(path, "fixture", digest)
     assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     report = result.report
+    assert report.source_sha256 == digest
     assert report.dwg_version == ("AC1032" if name == "dining" else "AC1015") and report.source_unit == unit
     assert report.bounds_source.min == (0, 0) and report.bounds_source.max == (6000, 4200)
     assert report.entity_counts["INSERT"] == 1 and "A-FURN" in report.layers
@@ -141,6 +142,8 @@ def test_invalid_drawing(reader, tmp_path):
 def test_cad_preview_api(reader, tmp_path, monkeypatch):
     """通过真实鉴权接口上传图纸并预览，验证跨项目和跨账号访问被拒绝。"""
     monkeypatch.setenv("FILE_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CAD_CACHE_DIR", str(tmp_path / "cache"))
+    get_settings.cache_clear()
     asyncio.run(check_preview(monkeypatch))
 
 
@@ -161,7 +164,24 @@ async def check_preview(monkeypatch):
         assert response.status_code == 200, response.text[:300]
         data = response.json()["data"]
         assert data["report"]["source_id"] == file_id and len(data["entities"]) == 16
+        assert data["report"]["source_sha256"] == hashlib.sha256(content).hexdigest()
         assert data["entities"][0]["path"].startswith("M0,0")
-        assert (await owner.get(f"{base}/{file_id}")).content == content
+        assert response.headers["X-Preview-Cache"] == "miss"
+        headers = {"If-None-Match": response.headers["ETag"]}
+        assert (await other.get(url, headers=headers)).status_code == 404
+        again = await owner.get(url, headers=headers)
+        assert again.status_code == 304 and not again.content
+        assert again.headers["X-Preview-Cache"] == "memory"
+        refreshed = await owner.get(url, headers=headers, params={"refresh": True})
+        assert refreshed.status_code == 200 and refreshed.headers["X-Preview-Cache"] == "refresh"
+        assert refreshed.json()["data"] == data
+        system = await owner.get(url, headers=headers, params={"system_fonts_only": True})
+        assert system.status_code == 200 and system.headers["ETag"] != response.headers["ETag"]
+        original = await owner.get(f"{base}/{file_id}")
+        assert original.content == content
+        conditional = {"If-None-Match": original.headers["ETag"]}
+        assert (await owner.get(f"{base}/{file_id}", headers=conditional)).status_code == 304
+        assert (await other.get(f"{base}/{file_id}", headers=conditional)).status_code == 404
+        assert (await owner.get(f"{base}/{file_id}?refresh=true", headers=conditional)).content == content
         text = await owner.post(base, files={"file": ("说明.txt", b"note")}, data={"category": "document"})
         assert (await owner.get(f"{base}/{text.json()['data']['id']}/preview")).status_code == 422

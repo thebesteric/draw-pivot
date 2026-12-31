@@ -81,6 +81,7 @@ cover/
 /logs/
 /data/projects/
 /data/fonts/
+/data/cache/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal

@@ -15,6 +15,30 @@ from .renderers import svg
 from .styles import StyleResolver
 
 
+def trusted_bounds(obj: DXFGraphic) -> Bounds | None:
+    """只使用已变换到世界坐标的有限顶点，跳过无限线、代理对象和未知坐标系。"""
+    try:
+        if obj.dxftype() == "MESH":
+            points = obj.vertices
+        elif obj.dxftype() == "IMAGE":
+            points = obj.boundary_path_wcs()
+        elif obj.dxftype() == "LEADER" and not obj.dxf.get("path_type", 0):
+            points = obj.vertices
+        else:
+            return None
+        # 不为诊断再次展开复杂几何，也不把缺失范围退化成原点。
+        if not 2 <= len(points) <= 10000:
+            return None
+        xs, ys = zip(*((float(p[0]), float(p[1])) for p in points))
+        if not all(map(math.isfinite, xs)) or not all(map(math.isfinite, ys)):
+            return None
+        if min(xs) == max(xs) and min(ys) == max(ys):
+            return None
+        return Bounds(min=(min(xs), min(ys)), max=(max(xs), max(ys)))
+    except (ezdxf.DXFError, ArithmeticError, ValueError, TypeError, AttributeError, IndexError):
+        return None
+
+
 class DrawingLimit(Exception):
     """表示图纸展开深度、图元或顶点数超出预览预算。"""
 
@@ -46,7 +70,7 @@ class LibreDwgAdapter(CadAdapter):
         self.entities: list[Geometry] = []
         self.diagnostics = inspector.Diagnostics()
         self.visited = self.vertices = 0
-        self.styles = StyleResolver(self.doc, self.diagnostics)
+        self.styles = StyleResolver(self.doc)
         self.include_hidden = include_hidden
         self.font_dir = font_dir
         # 保留模型空间的重绘顺序，尤其是遮罩和遮罩之后绘制的文字。
@@ -67,12 +91,19 @@ class LibreDwgAdapter(CadAdapter):
         # 浏览器预览可临时启用关闭或冻结的图层，业务提取仍默认只读可见层。
         if (not self.include_hidden and (source_layer.off or source_layer.frozen)) or obj.dxf.get("invisible", 0):
             return
+        # 零图层继承实际层，外层参照也会影响子图元的可见性，诊断与正常绘制共用同一条图层链。
+        layers = (source_layer.name,)
+        if parent:
+            layers += tuple(name for name in parent.layers if name != source_layer.name)
+        diagnostics = inspector.ObjectDiagnostics(self.diagnostics, key, handle, kind, layers)
         parser = self.registry.get(kind)
         if parser is None:
-            self.diagnostics.failed[kind] += 1
+            # 超过明细预算后只累计次数，不再读取额外的网格顶点。
+            bounds = trusted_bounds(obj) if self.diagnostics.recorded["failed"] < inspector.DETAIL_LIMIT else None
+            diagnostics.fail("UNSUPPORTED_ENTITY", bounds)
             return
         try:
-            style = self.styles.resolve(obj, source_layer, parent)
+            style = self.styles.resolve(obj, source_layer, parent, diagnostics)
             ctx = ParseContext(
                 key,
                 handle,
@@ -80,7 +111,7 @@ class LibreDwgAdapter(CadAdapter):
                 kind,
                 depth,
                 self._expand,
-                self.diagnostics,
+                diagnostics,
                 self.max_points - self.vertices,
                 style,
             )
@@ -89,7 +120,7 @@ class LibreDwgAdapter(CadAdapter):
                 return
             points = geometry.points
             if not points or not all(math.isfinite(x) and math.isfinite(y) for x, y in points):
-                self.diagnostics.failed[kind] += 1
+                diagnostics.fail("INVALID_GEOMETRY")
                 return
             if len(self.entities) >= self.max_entities:
                 raise DrawingLimit(5, "Drawing exceeds the visible entity budget.")
@@ -107,7 +138,7 @@ class LibreDwgAdapter(CadAdapter):
             NotImplementedError,
         ):
             # 局部损坏的对象必须在报告中列出，仍允许查看其余可读图形。
-            self.diagnostics.failed[kind] += 1
+            diagnostics.fail("PARSE_FAILED")
 
     def inspect(self, source: str) -> InspectionReport:
         """汇总当前文件的预检结果，避免重复读图。"""
@@ -116,7 +147,11 @@ class LibreDwgAdapter(CadAdapter):
     def extract(self, source: str, selection: Bounds | None) -> CadDocument:
         """按源图包围盒筛选候选对象，保留跨越选区边界的完整几何。"""
         entities = self.entities if selection is None else [e for e in self.entities if selection.intersects(e.bounds)]
-        return CadDocument(self.inspect(source), entities, list(self.styles.layers.values()))
+        report = self.inspect(source)
+        if selection is not None and report.objects:
+            # 汇总仍覆盖整图，选区之外的实例在本次预览里不能高亮。
+            report.objects = self.diagnostics.snapshot(entities)
+        return CadDocument(report, entities, list(self.styles.layers.values()))
 
     def render_preview(self, document: CadDocument, sheet_id: str) -> CadPreview:
         """输出纯数值 SVG 路径和文字参数，由浏览器统一翻转 Y 轴。"""

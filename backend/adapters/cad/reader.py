@@ -133,7 +133,10 @@ class DwgReader:
                     self.settings.cad_preview_mb * MIB,
                     deadline,
                 )
-                return CadPreview.model_validate_json(preview.read_bytes())
+                result = CadPreview.model_validate_json(preview.read_bytes())
+                # 以复制后核验的原件摘要绑定诊断快照，不能用 DWG 格式版本代替文件版本。
+                result.report.source_sha256 = digest
+                return result
         except ValidationError as exc:
             raise InvalidMaterial("CAD_INVALID", "Invalid drawing result.") from exc
         except (OSError, psutil.Error) as exc:

@@ -143,17 +143,20 @@ class FontRegistry:
                 item.scope_type = self.scopes.get(alias, "SYSTEM")
                 if item.status != "partial":
                     item.status = self.status[file]
-                if item.status == "available" and (key not in self.runs or key in self.substitutions):
-                    # 缺字仅归因于应当绘制该字符的字体，不对同组主字体和大字体同时告警。
+                if item.status in ("available", "partial") and (key not in self.runs or key in self.substitutions):
+                    # 只展示实际试绘失败的字符，未检查的字符和同组其他字体不能推断为缺字。
                     for char in text:
+                        if len(item.missing_samples) >= 8:
+                            break
                         if (
                             not char.isspace()
                             and (len(names) == 1 or (ord(char) > 127) == bool(index))
                             and (file, char) in self.cache
                             and self.cache[file, char] is None
+                            and char not in item.missing_samples
                         ):
                             item.status = "partial"
-                            break
+                            item.missing_samples.append(char)
             elif alias in self.disabled:
                 item.status = "disabled"
             if key not in self.runs:
@@ -197,11 +200,11 @@ class FontRegistry:
             self.runs[key] = run
             self.remaining_chars -= len(run)
 
-    def _position(
-        self, text: str, font: FontStyle, primary: Path | None, secondary: Path | None
-    ) -> list[tuple[int, float, float]] | None:
+    def _position(self, text: str, font: FontStyle, primary: Path | None, secondary: Path | None) -> list[tuple[int, float, float]] | None:
         """按字体的前进距离排版，保持行距、对齐方式和原始插入点。"""
         lines = text.split("\n")
+        if font.vertical:
+            return self._columns(lines, font, primary, secondary)
         top = {"alphabetic": 0, "central": -0.5, "text-before-edge": -1, "text-after-edge": 0}[font.baseline]
         if font.baseline in ("central", "text-after-edge"):
             top += (len(lines) - 1) * (0.625 if font.baseline == "central" else 1.25)
@@ -223,3 +226,23 @@ class FontRegistry:
             shift = {"start": 0.0, "middle": x / 2, "end": x}[font.anchor]
             run.extend((i, round(pos - shift, 6), top - row * 1.25) for i, pos in items)
         return run
+
+    def _columns(self, lines: list[str], font: FontStyle, primary: Path | None, secondary: Path | None) -> list[tuple[int, float, float]] | None:
+        """竖排逐字向下、换行向左，以整组字格计算附着点，缺字时整段交给浏览器。"""
+        width = 1 + (len(lines) - 1) * 1.25
+        height = max(map(len, lines))
+        left = {"start": 0, "middle": -width / 2, "end": -width}[font.anchor]
+        top = {"alphabetic": 0, "central": height / 2 - 1, "text-before-edge": -1, "text-after-edge": height - 1}[font.baseline]
+        result = []
+        for col, line in enumerate(lines):
+            for row, char in enumerate(line):
+                if char.isspace():
+                    continue
+                file = secondary if ord(char) > 127 else primary
+                glyph = self._glyph(file, char) if file else None
+                if glyph is None:
+                    return None
+                index, advance = glyph
+                x = left + (len(lines) - col - 1) * 1.25 + (1 - advance) / 2
+                result.append((index, round(x, 6), top - row))
+        return result

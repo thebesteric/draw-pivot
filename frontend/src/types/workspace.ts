@@ -2,7 +2,7 @@ export const categories = {
   main_dwg: '主图',
   document: '文档',
   render: '效果图',
-  supplement: '补件',
+  supplement: '补充资料',
 }
 export type Category = keyof typeof categories
 

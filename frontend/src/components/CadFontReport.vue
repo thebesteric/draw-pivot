@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { uploadFonts } from '../api/fonts'
 import { useAuth } from '../stores/auth'
-import type { FontDependency } from '../types/cad'
+import { fontStatusLabels, type FontDependency } from '../types/cad'
 
 defineProps<{ fonts: FontDependency[]; count: number; systemOnly: boolean }>()
 const emit = defineEmits<{ reload: []; system: [value: boolean]; uploaded: [messages: string[]] }>()
@@ -28,10 +28,6 @@ async function addFonts() {
 }
 
 const auth = useAuth()
-const labels = {
-  available: '已匹配', missing: '未入库', disabled: '已停用', invalid: '文件异常',
-  partial: '部分缺字', limit: '超出预算',
-}
 </script>
 
 <template>
@@ -46,10 +42,10 @@ const labels = {
     <div v-if="failures.length" role="alert"><p v-for="(message, index) in failures" :key="index">{{ message }}</p></div>
     <details :open="count > 0">
       <summary>字体依赖 · {{ fonts.length }} 项 <strong v-if="count">{{ count }} 项待处理</strong></summary>
-      <p v-if="count">未匹配的文字可能使用替代字体，字形和字距可能有差异。可上传同名授权字体，成功后自动重新检测。</p>
       <div v-for="font in fonts" :key="font.name" class="font">
-        <div><b>{{ font.name }}</b><span :class="{ issue: font.status !== 'available' }">{{ labels[font.status] }}</span></div>
-        <small><template v-if="font.scope_type">{{ font.scope_type === 'USER' ? '个人' : '系统' }} · </template>引用 {{ font.references }} 段<template v-if="font.browser_count"> · 本机显示 {{ font.browser_count }} 段</template>
+        <div><b>{{ font.name }}</b><span :class="{ issue: font.status !== 'available' }">{{ fontStatusLabels[font.status] }}</span></div>
+        <small><template v-if="font.scope_type">{{ font.scope_type === 'PROJECT' ? '项目' : font.scope_type === 'USER' ? '个人' : '系统' }} · </template>引用 {{ font.references }} 段<template v-if="font.browser_count"> · 本机显示 {{ font.browser_count }} 段</template>
+          <template v-if="font.missing_samples?.length"> · 缺字样例 {{ font.missing_samples.join('、') }}</template>
           <template v-if="font.substitutes.length"> · 替代 {{ font.substitutes.join('、') }}</template>
         </small>
       </div>

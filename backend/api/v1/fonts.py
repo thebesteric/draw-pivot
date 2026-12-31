@@ -1,4 +1,4 @@
-"""系统和个人字体库的查询、登记、启停与个人移除接口。"""
+"""系统、个人与项目字体库的查询、登记、启停与个人移除接口。"""
 
 from http import HTTPStatus
 from typing import Annotated
@@ -9,7 +9,7 @@ from pydantic import UUID7
 
 from backend.api.v1.auth import CurrentUser
 from backend.core.config import Settings, get_settings
-from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts
+from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts, ProjectFonts
 from backend.schemas.rbac import Directory
 from backend.services.errors import UploadTooLarge
 from backend.services.font_service import FontService
@@ -20,14 +20,15 @@ router = APIRouter(prefix="/cad-fonts", tags=["cad-fonts"])
 personal_router = APIRouter(prefix="/me/cad-fonts", tags=["cad-fonts"])
 
 
+project_router = APIRouter(prefix="/projects/{project_id}/cad-fonts", tags=["cad-fonts"])
+
+
 def font_service(db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]) -> FontService:
     """仅向具备管理身份的请求提供系统字体服务。"""
     return FontService(db, user, settings)
 
 
-def personal_service(
-    db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]
-) -> FontService:
+def personal_service(db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]) -> FontService:
     """从当前会话确定个人字体所有者。"""
     return FontService(db, user, settings, personal=True)
 
@@ -43,9 +44,7 @@ async def list_fonts(service: Fonts) -> R[Directory[FontInfo]]:
 
 
 @router.post("", status_code=201)
-async def upload_font(
-    service: Fonts, file: UploadFile, license_confirmed: Annotated[bool, Form()] = False
-) -> R[FontInfo]:
+async def upload_font(service: Fonts, file: UploadFile, license_confirmed: Annotated[bool, Form()] = False) -> R[FontInfo]:
     """登记单个字体，批量上传时每个文件独立报告处理结果。"""
     if file.size is not None and file.size > MAX_BYTES:
         raise UploadTooLarge("FONT_TOO_LARGE", "Font exceeds the size limit.")
@@ -66,9 +65,7 @@ async def my_fonts(service: Personal) -> R[PersonalFonts]:
 
 
 @personal_router.post("", status_code=201)
-async def add_my_font(
-    service: Personal, file: UploadFile, license_confirmed: Annotated[bool, Form()] = False
-) -> R[FontInfo]:
+async def add_my_font(service: Personal, file: UploadFile, license_confirmed: Annotated[bool, Form()] = False) -> R[FontInfo]:
     """将校验通过的字体登记到个人目录。"""
     return await upload_font(service, file, license_confirmed)
 
@@ -82,5 +79,38 @@ async def toggle_my_font(font_id: UUID7, data: FontUpdate, service: Personal) ->
 @personal_router.delete("/{font_id}")
 async def remove_my_font(font_id: UUID7, service: Personal) -> R[None]:
     """删除当前用户的字体归属，不影响他人的绑定。"""
+    await service.remove(font_id)
+    return R[None].success()
+
+
+def project_service(project_id: UUID7, db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]) -> FontService:
+    """由项目路径确定共享目录，业务层校验成员权限。"""
+    return FontService(db, user, settings, project_id=project_id)
+
+
+ProjectLibrary = Annotated[FontService, Depends(project_service)]
+
+
+@project_router.get("")
+async def project_fonts(service: ProjectLibrary) -> R[ProjectFonts]:
+    """返回成员可见的项目字体及用量。"""
+    return R[ProjectFonts].success(data=await service.project_fonts())
+
+
+@project_router.post("", status_code=201)
+async def add_project_font(service: ProjectLibrary, file: UploadFile, license_confirmed: Annotated[bool, Form()] = False) -> R[FontInfo]:
+    """登记已确认项目共享授权的字体。"""
+    return await upload_font(service, file, license_confirmed)
+
+
+@project_router.put("/{font_id}")
+async def toggle_project_font(font_id: UUID7, data: FontUpdate, service: ProjectLibrary) -> R[FontInfo]:
+    """只切换当前项目的字体绑定。"""
+    return R[FontInfo].success(data=await service.update(font_id, data))
+
+
+@project_router.delete("/{font_id}")
+async def remove_project_font(font_id: UUID7, service: ProjectLibrary) -> R[None]:
+    """移除项目绑定，保留其他归属。"""
     await service.remove(font_id)
     return R[None].success()

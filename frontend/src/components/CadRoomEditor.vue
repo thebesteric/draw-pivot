@@ -1,0 +1,358 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { errorMessage } from '../api'
+import { roomApi, type Calibration, type RoomResult, type RoomScope, type RoomShape, type RoomDetail, type DrawingGroup } from '../api/room'
+import type { Bounds, Point } from '../types/cad'
+import RoomOverlay from './RoomOverlay.vue'
+
+const props = defineProps<{
+  roomId?: string
+  groups: DrawingGroup[]
+  initialGroup?: string
+  projectId: string
+  fileId: string
+  sha256: string
+  writable: boolean
+  unit: string
+  calibration?: Calibration
+  selection?: Bounds
+  view: number[]
+  ratio: number
+  picking: boolean
+}>()
+const emit = defineEmits<{ close: []; saved: [value: RoomDetail]; basis: [value: NonNullable<DrawingGroup["basis"]>]; select: []; restore: [result: RoomResult]; fit: [bounds: Bounds] }>()
+const abort = new AbortController()
+const api = roomApi(props.projectId, props.fileId, abort.signal)
+const state = ref<RoomDetail>()
+const groupId = ref(props.initialGroup ?? '')
+const targetGroup = computed(() => props.groups.find(g => g.id === groupId.value))
+const result = ref<RoomResult>()
+const shape = ref<RoomShape>({ name: '', boundary: [], openings: [] })
+const busy = ref(false)
+const error = ref('')
+const message = ref('')
+const compact = ref(false)
+const tracing = ref(false)
+const walls = ref(false)
+const corner = ref(0)
+const editable = computed(() => props.writable && (!props.roomId || !!state.value))
+/** 只允许在产生候选的选区、单位及标定依据下保存，防止不同设备的草稿混用。 */
+function sameScope(scope: RoomScope) {
+  return !!props.selection && scope.unit === (props.unit || null)
+    && scope.selection.min.every((n, i) => n === props.selection!.min[i])
+    && scope.selection.max.every((n, i) => n === props.selection!.max[i])
+    && (props.unit !== 'custom' || (scope.calibration?.entity_id === props.calibration?.entity_id
+      && scope.calibration?.length_mm === props.calibration?.length_mm))
+}
+const current = computed(() => !!result.value && sameScope(result.value.scope))
+// 范围或单位变化时立即结束描边，不能让旧轮廓遮住新选区。
+watch(current, matches => {
+  if (!matches) {
+    tracing.value = false
+    compact.value = false
+  }
+})
+const changed = computed(() => JSON.stringify(result.value?.shape) !== JSON.stringify(shape.value))
+const dirty = computed(() => !!result.value && (changed.value || (!!state.value
+  && (state.value.group_id !== groupId.value || state.value.result !== result.value))))
+const points = computed(() => shape.value.boundary)
+const unitScale = computed(() => result.value?.to_mm?.[0])
+const notices: Record<string, string> = {
+  OPEN_BOUNDARY: '未识别到包围选区中心的闭合房间。请调整选区，或手动描边。',
+  UNKNOWN_UNIT: '单位待确认。请在底部选择源图单位，或点选直线标定后重新识别。',
+  NO_NAME: '没有识别到房名，请补充。',
+  MULTIPLE_NAMES: '有多处房名候选，请核对名称。',
+  COMPLEX_BOUNDARY: '轮廓超过 128 个顶点，请缩小选区或手动描边。',
+  WALL_GAP_CLOSED: '选区内已连接不超过 1 mm 的共线墙缝，请核对边界。',
+  CURVED_WALL: '选区包含曲墙，自动识别仅使用直墙。',
+  OPENING_LIMIT: '洞口数量超过上限，请缩小选区。',
+}
+
+/** 仅用于拖动时的草稿估算，最终面积由服务端校验轮廓后计算。 */
+const area = computed(() => {
+  const scale = unitScale.value
+  if (!scale || !current.value || points.value.length < 3 || tracing.value) return '待确认'
+  let twice = 0
+  const [x, y] = points.value[0]
+  points.value.forEach(([a, b], i) => {
+    const [u, v] = points.value[(i + 1) % points.value.length]
+    twice += (a - x) * (v - y) - (u - x) * (b - y)
+  })
+  const square = changed.value ? Math.abs(twice) * scale ** 2 / 2 : result.value?.area_mm2
+  return square && Number.isFinite(square) ? (square / 1e6).toFixed(2) + ' m²' : '待确认'
+})
+
+/** 洞口的实际宽度取自当前校正后的墙边。 */
+function length(edge: number) {
+  const a = points.value[edge]
+  const b = points.value[(edge + 1) % points.value.length]
+  return a && b && unitScale.value ? Math.hypot(a[0] - b[0], a[1] - b[1]) * unitScale.value : 0
+}
+
+/** 保持服务器证据不可变，表单单独保留一份可撤销的校正副本。 */
+function apply(value: RoomResult) {
+  result.value = value
+  shape.value = JSON.parse(JSON.stringify(value.shape))
+  corner.value = 0
+  tracing.value = false
+  message.value = ''
+  error.value = ''
+}
+
+/** 串行请求，避免旧候选覆盖刚保存的版本。 */
+async function request(task: () => Promise<void>) {
+  if (busy.value) return
+  busy.value = true
+  error.value = ''
+  message.value = ''
+  try {
+    await task()
+  } catch (cause) {
+    if (!abort.signal.aborted) error.value = errorMessage(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 重新载入时只替换指定编号的草稿，绝不通过文件编号选择其他房间。 */
+function load(force = false) {
+  const id = state.value?.id ?? props.roomId
+  if (!id || (force && !discard())) return
+  return request(async () => {
+    const value = await api.read(id)
+    if (abort.signal.aborted) return
+    if (value.result.scope.sha256 !== props.sha256) {
+      error.value = '当前底图版本已改变，请刷新预览。'
+      return
+    }
+    state.value = value
+    groupId.value = value.group_id
+    apply(value.result)
+    emit('restore', value.result)
+    message.value = '已载入确认版本 V' + value.version
+  })
+}
+
+/** 只发送范围和标定依据，服务端按文件摘要提取证据。 */
+function recognize() {
+  if (!props.selection || !editable.value || !discard()) return
+  if (props.unit === 'custom' && !props.calibration) {
+    error.value = '旧标定缺少直线依据，请重新标定。'
+    return
+  }
+  const scope: RoomScope = {
+    sha256: props.sha256, selection: props.selection, unit: props.unit || null,
+    calibration: props.unit === 'custom' ? props.calibration ?? null : null,
+  }
+  return request(async () => {
+    const value = await api.recognize(scope)
+    if (abort.signal.aborted) return
+    apply(value)
+    emit('fit', scope.selection)
+  })
+}
+
+/** 每次确认都重新检查重叠房间的编号和版本。关闭提示保留草稿，禁止自动覆盖新变化。 */
+function save() {
+  if (!result.value || !current.value || !editable.value) return
+  const scope = result.value.scope
+  const group = targetGroup.value
+  return request(async () => {
+    let change = await api.confirm(scope, shape.value, state.value, group)
+    if (!change.saved && change.overlaps.length && !abort.signal.aborted) {
+      const names = change.overlaps.slice(0, 8).map(item => '「' + item.name + '」 ' + (item.area_mm2 / 1e6).toFixed(3) + ' m²')
+      if (!window.confirm('与同层同方案的 ' + change.overlaps.length + ' 个房间重叠。\n' + names.join('\n')
+        + '\n面积合计会重复计算重叠部分。仍要保存吗？')) return
+      const confirmed = Object.fromEntries(change.overlaps.map(item => [item.id, item.version]))
+      change = await api.confirm(scope, shape.value, state.value, group, confirmed)
+    }
+    if (abort.signal.aborted) return
+    if (!change.saved) {
+      error.value = '重叠房间已变化，请重新核对后保存。'
+      return
+    }
+    state.value = change.saved
+    groupId.value = change.saved.group_id
+    apply(change.saved.result)
+    message.value = '已确认保存 V' + change.saved.version
+    emit('saved', change.saved)
+  })
+}
+
+/** 防止主动重识别或关闭时意外覆盖人工修改。 */
+function discard() {
+  return !dirty.value || window.confirm('放弃未保存的房间校正？')
+}
+
+/** 退出叠图模式，保留原有选区和比例。 */
+function close() {
+  if (busy.value || !discard()) return false
+  emit('close')
+  return true
+}
+defineExpose({ close })
+
+/** 拖动或描边只修改当前草稿。 */
+function change(index: number, point: Point) {
+  if (!editable.value || busy.value || index >= 128) return
+  points.value[index] = point
+  corner.value = index
+  message.value = ''
+}
+
+/** 重画会使原来的边索引失效，需要重新确认洞口。 */
+function trace() {
+  if (points.value.length && !window.confirm('重新描边会清空当前顶点和洞口，可通过还原撤销。')) return
+  shape.value.boundary = []
+  shape.value.openings = []
+  corner.value = 0
+  tracing.value = true
+  compact.value = true
+  message.value = ''
+}
+
+/** 修改洞口距离时保留真实墙边比例，避免角点调整后洞口脱离边界。 */
+function distance(index: number, field: 'start' | 'end', event: Event) {
+  const opening = shape.value.openings[index]
+  const value = (event.target as HTMLInputElement).valueAsNumber
+  const wallLength = length(opening.edge)
+  if (wallLength && Number.isFinite(value)) opening[field] = value / wallLength
+  else (event.target as HTMLInputElement).value = String(+(opening[field] * wallLength).toFixed(2))
+}
+
+onMounted(() => load())
+onBeforeUnmount(() => abort.abort())
+</script>
+
+<template>
+  <RoomOverlay v-if="result && current" :result="result" :shape="shape" :ratio="ratio" :view="view"
+    :editable="editable && !busy" :tracing="tracing" :walls="walls" :corner="corner"
+    @change="change" @select="corner = $event" />
+  <section v-if="!picking" class="room-panel" aria-label="单房间识别与校正" :class="{ compact }">
+    <div class="bar">
+      <strong>{{ tracing ? '依次点选墙角' : compact ? (shape.name || '房间') + ' · ' + area : state ? editable ? '编辑房间' : '查看房间' : '新增房间' }}</strong>
+      <template v-if="tracing">
+        <button :disabled="!points.length" @click="points.pop()">撤回</button>
+        <button :disabled="points.length < 3" @click="tracing = false; compact = false; corner = 0">闭合</button>
+        <button @click="apply(result!); compact = false">取消</button>
+      </template>
+      <template v-else>
+        <button @click="compact = !compact">{{ compact ? '展开校正' : '收起' }}</button>
+        <button aria-label="返回房间列表" :disabled="busy" @click="close">返回列表</button>
+      </template>
+    </div>
+    <template v-if="!compact">
+      <p v-if="busy" role="status">正在处理房间数据…</p>
+      <p v-if="error" class="warning" role="alert">{{ error }}</p>
+      <p v-if="!state && roomId && !busy"><button @click="load()">重新读取</button></p>
+      <p v-if="state && !editable">只读模式 · 已确认 V{{ state.version }}</p>
+      <label v-if="groups.length" class="line">分组
+        <select v-model="groupId" aria-label="房间分组" :disabled="busy || !editable">
+          <option disabled value="">请选择楼层、区域和方案</option>
+          <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.floor }} · {{ g.zone }} · {{ g.scheme }}</option>
+        </select>
+      </label>
+      <p v-else>首次保存将建立「未指定楼层 · 默认区域 · 方案 A」。</p>
+      <div v-if="targetGroup?.basis && editable" class="actions">
+        <small>分组比例 1 单位 = {{ +targetGroup.basis.to_mm[0].toPrecision(8) }} mm</small>
+        <button :disabled="busy" @click="emit('basis', targetGroup.basis)">使用分组标定</button>
+      </div>
+      <div class="actions">
+        <button v-if="state" :disabled="busy" @click="load(true)">载入已确认</button>
+        <template v-if="editable">
+          <button :disabled="busy" @click="discard() && emit('select')">{{ selection ? '重新框选' : '框选房间' }}</button>
+          <button class="primary" :disabled="!selection || busy" @click="recognize">{{ result ? '重新识别' : '开始识别' }}</button>
+        </template>
+      </div>
+      <p v-if="state && editable">保存将更新「{{ state.result.shape.name }}」。要添加其他房间，请返回列表点「新增房间」。</p>
+      <p v-if="!result && editable">框选一个房间，包含四周墙线及门窗，让选区中心落在室内。使用源图默认可见图层。</p>
+      <p v-if="result && !current" class="warning">范围或单位已改变，请重新识别或载入已确认版本。</p>
+      <template v-if="result && current">
+        <div class="summary">
+          <span>{{ changed ? '估算净面积' : result === state?.result ? '已确认净面积' : '候选净面积' }}</span>
+          <strong>{{ area }}</strong>
+        </div>
+        <p v-if="message && !dirty" role="status" class="success">{{ message }}</p>
+        <template v-for="notice in result.notices" :key="notice">
+          <p v-if="!(notice === 'OPEN_BOUNDARY' && points.length >= 3 || notice === 'NO_NAME' && shape.name)" class="warning">{{ notices[notice] }}</p>
+        </template>
+        <p>绿色边界 · 橙色门洞 · 蓝色窗洞</p>
+        <label><input v-model="walls" type="checkbox" /> 显示墙线（{{ result.walls.length }} 段）</label>
+        <fieldset :disabled="busy || !editable">
+          <label class="line">房名 <input v-model="shape.name" aria-label="房间名称" maxlength="120" placeholder="请输入房名" /></label>
+          <details>
+            <summary>边界校正 · {{ points.length }} 个顶点</summary>
+            <p>收起面板可拖动白色顶点。坐标沿用源图单位。</p>
+            <div v-if="points.length" class="line">
+              <select v-model.number="corner" aria-label="选择顶点">
+                <option v-for="(_, i) in points" :key="i" :value="i">点 {{ i + 1 }}</option>
+              </select>
+              <input v-model.number="points[corner][0]" type="number" aria-label="顶点 X" />
+              <input v-model.number="points[corner][1]" type="number" aria-label="顶点 Y" />
+            </div>
+          </details>
+          <div v-if="editable" class="actions">
+            <button @click="trace">手动描边</button>
+            <button :disabled="!changed" @click="apply(result)">还原校正</button>
+          </div>
+          <details open>
+            <summary>门窗洞口 · {{ shape.openings.length }}</summary>
+            <p v-if="shape.openings.length">从起点到下一顶点，输入起止距离（毫米）。</p>
+            <div v-for="(o, i) in shape.openings" :key="i" class="opening">
+              <div class="line">
+                <select v-model="o.kind" aria-label="洞口类型"><option value="door">门</option><option value="window">窗</option></select>
+                <select v-model.number="o.edge" aria-label="洞口所在边">
+                  <option v-for="(_, edge) in points" :key="edge" :value="edge">{{ edge + 1 }} → {{ (edge + 1) % points.length + 1 }}</option>
+                </select>
+                <button @click="shape.openings.splice(i, 1)">删除</button>
+              </div>
+              <div v-if="unitScale" class="line">
+                <input type="number" aria-label="洞口起点" :value="+(length(o.edge) * o.start).toFixed(2)" @change="distance(i, 'start', $event)" />
+                <input type="number" aria-label="洞口终点" :value="+(length(o.edge) * o.end).toFixed(2)" @change="distance(i, 'end', $event)" />
+                <span>{{ +((o.end - o.start) * length(o.edge)).toFixed(2) }} mm</span>
+              </div>
+            </div>
+            <button v-if="editable && unitScale" :disabled="points.length < 3 || shape.openings.length >= 64"
+              @click="shape.openings.push({ kind: 'door', edge: 0, start: 0.25, end: 0.5 })">添加洞口</button>
+          </details>
+        </fieldset>
+        <details>
+          <summary>来源依据</summary>
+          <p>房名 · {{ result.name_source ?? '人工填写或待核实' }}</p>
+          <p v-for="(refs, i) in result.edge_sources" :key="'w' + i">边 {{ i + 1 }} · {{ refs.join('、') || '人工校正' }}</p>
+          <p v-for="(refs, i) in result.opening_sources" :key="'o' + i">洞口 {{ i + 1 }} · {{ refs.join('、') || '人工校正' }}</p>
+          <p v-if="changed">以上为校正前的来源，保存后将重新匹配。</p>
+        </details>
+        <button v-if="editable" class="primary save" :disabled="busy || (groups.length > 0 && !targetGroup) || !shape.name.trim() || area === '待确认'" @click="save">确认保存</button>
+      </template>
+    </template>
+  </section>
+</template>
+
+<style scoped>
+.room-panel {
+  position: absolute; top: 8px; right: 8px; max-height: calc(100% - 16px); width: min(340px, calc(100% - 16px));
+  color: var(--ink); background: var(--surface); padding: 0 14px 12px; border-radius: 8px;
+  overflow: auto; box-shadow: 0 3px 16px #29292326; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.compact { padding-bottom: 0; width: fit-content; max-width: calc(100% - 16px); }
+.bar, .line, .actions, .summary { display: flex; align-items: center; gap: 6px; margin-block: 8px; }
+.actions, .bar { flex-wrap: wrap; }
+.bar { position: sticky; top: 0; padding: 8px 0; margin: 0; background: var(--surface); z-index: 1; }
+.bar strong { flex: 1; }
+.room-panel button { padding: 5px 8px; color: var(--accent); background: var(--tint); border-radius: 5px; white-space: nowrap; }
+.room-panel button:disabled { cursor: default; opacity: .48; }
+.room-panel button.primary { color: white; background: var(--accent); }
+.room-panel button.save { width: 100%; padding: 8px; margin-top: 10px; }
+.bar button { background: transparent; }
+.summary { justify-content: space-between; color: var(--green); padding: 9px; border-radius: 5px; background: var(--green-tint); }
+.summary strong { font-size: 18px; }
+p { margin: 6px 0; font-size: 12px; color: var(--muted); }
+.warning { color: var(--amber); }
+.success { color: var(--green); }
+fieldset { border: none; padding: 0; margin: 0; min-width: 0; }
+.line input, select { border: 1px solid var(--line); background: var(--surface); border-radius: 4px; padding: 5px; min-width: 0; flex: 1; width: 0; color: inherit; }
+details { border-top: 1px solid var(--line); padding-block: 7px; }
+summary { font-weight: 600; cursor: pointer; }
+.opening { background: var(--wash); padding: 1px 6px; margin-block: 6px; border-radius: 5px; }
+</style>

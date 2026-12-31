@@ -10,7 +10,7 @@ from ezdxf.entities.ltype import compile_line_pattern
 
 from backend.domain.cad import CadLayer, EntityStyle, FontStyle, LineLabel
 
-from .inspector import Diagnostics
+from .inspector import ObjectDiagnostics
 from .linetypes import read_labels, scaled_labels
 
 
@@ -29,9 +29,8 @@ def positive(value: float, default: float = 1.0) -> float:
 class StyleResolver:
     """解析实体显式属性、随层属性和逐级随块属性。"""
 
-    def __init__(self, doc: Drawing, diagnostics: Diagnostics):
+    def __init__(self, doc: Drawing):
         """建立大小写无关的图层、线型和字体索引。"""
-        self.diagnostics = diagnostics
         self.scale = positive(doc.header.get("$LTSCALE", 1.0))
         self.default_weight = max(0, doc.header.get("$LWDEFAULT", 25)) / 100
         self.layers: dict[str, CadLayer] = {}
@@ -88,7 +87,7 @@ class StyleResolver:
             )
         return self.layers[key]
 
-    def resolve(self, obj: DXFGraphic, layer: CadLayer, parent: EntityStyle | None) -> EntityStyle:
+    def resolve(self, obj: DXFGraphic, layer: CadLayer, parent: EntityStyle | None, diagnostics: ObjectDiagnostics) -> EntityStyle:
         """先选择有效图层，再分别解析颜色、线型和线宽各自的继承规则。"""
         d = obj.dxf
         if d.hasattr("true_color") or 1 <= d.color <= 255:
@@ -116,21 +115,15 @@ class StyleResolver:
         dashes = tuple(length * factor for length in (pattern or ()))
         labels = ()
         if pattern is None or len(dashes) > 64 or any(not math.isfinite(v) or v < 0 for v in dashes):
-            self.diagnostics.approximate["LINETYPE_AS_SOLID"] += 1
+            diagnostics.approximate("LINETYPE_AS_SOLID")
             dashes = ()
         elif name.casefold() in self.complex_types and obj.dxftype() not in {"INSERT", "DIMENSION"}:
             labels = scaled_labels(self.complex_types[name.casefold()], factor)
             if not labels or not dashes:
-                self.diagnostics.approximate["COMPLEX_LINETYPE"] += 1
+                diagnostics.approximate("COMPLEX_LINETYPE")
                 labels = ()
-        # 子图元即使有独立图层，关闭外层参照时仍需隐藏，保留顺序并去重。
-        layers = (layer.name,)
-        if parent:
-            layers += tuple(n for n in parent.layers if n != layer.name)
         font = self._font(obj) if obj.dxftype() in {"TEXT", "MTEXT", "ATTRIB", "ATTDEF"} else None
-        return EntityStyle(
-            color=rgb, linetype=name, weight_mm=width, layers=layers, dashes=dashes, font=font, labels=labels
-        )
+        return EntityStyle(color=rgb, linetype=name, weight_mm=width, layers=diagnostics.layers, dashes=dashes, font=font, labels=labels)
 
     def _font(self, obj: DXFGraphic | None, style=None) -> FontStyle:
         """从文字样式和大字体选择本地中文字体族，仅返回受控标识和文件名。"""
@@ -154,12 +147,7 @@ class StyleResolver:
         }
         # 优先大字体和具体字体，样式名称可能与实际配置的字体无关。
         match = next(
-            (
-                key
-                for hint in (big, face, family, name)
-                for key, aliases in choices.items()
-                if any(alias in hint.casefold() for alias in aliases)
-            ),
+            (key for hint in (big, face, family, name) for key, aliases in choices.items() if any(alias in hint.casefold() for alias in aliases)),
             None,
         )
         substitute = bool(big) or face.lower().endswith(".shx") or match is None or not (face or family)
@@ -171,22 +159,22 @@ class StyleResolver:
             row, col = divmod(max(0, min(d.attachment_point - 1, 8)), 3)
             anchor = ("start", "middle", "end")[col]
             baseline = ("text-before-edge", "central", "text-after-edge")[row]
-            width = 1.0
+            # MTEXT 实体的 width 表示换行框宽度，实际字宽系数来自文字样式。
+            width = positive(style.dxf.width) if style else 1.0
         else:
             align = obj.get_align_enum().name
-            anchor = (
-                "end"
-                if align.endswith("RIGHT")
-                else "middle"
-                if align.endswith("CENTER") or align == "MIDDLE"
-                else "start"
-            )
+            anchor = "end" if align.endswith("RIGHT") else "middle" if align.endswith("CENTER") or align == "MIDDLE" else "start"
             baseline = "alphabetic"
             for prefix, position in (("TOP", "text-before-edge"), ("MIDDLE", "central"), ("BOTTOM", "text-after-edge")):
                 if align.startswith(prefix):
                     baseline = position
             width = positive(obj.dxf.width)
+        # MTEXT 显式方向优先于样式。旋转九十度的横排标注仍应沿本地 X 轴排版。
+        vertical = bool(style and style.dxf.flags & 4)
+        if obj is not None and obj.dxftype() == "MTEXT" and obj.dxf.flow_direction != 5:
+            vertical = obj.dxf.flow_direction == 3
         return FontStyle(
+            vertical=vertical,
             source=label[:160],
             family=match or "sans",
             substitute=substitute,

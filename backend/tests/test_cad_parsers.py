@@ -4,6 +4,7 @@ import ezdxf
 import pytest
 
 from backend.adapters.cad.adapter import LibreDwgAdapter
+from backend.adapters.cad.inspector import DETAIL_LIMIT
 from backend.adapters.cad.registry import ParserRegistry, default_registry
 
 
@@ -76,6 +77,53 @@ def test_hatch_pattern_and_gradient(tmp_path):
     reduced = preview(doc, tmp_path, max_points=20)
     assert reduced.patterns[pattern.dxf.handle] == ""
     assert reduced.report.approximate_counts == {"PATTERN_OUTLINE": 1}
+    detail, = reduced.report.objects
+    assert (detail.location, detail.path, detail.reason) == ("entity", pattern.dxf.handle, "PATTERN_OUTLINE")
+
+
+def test_diagnostic_instances(tmp_path):
+    """同一顶层块的两个内层实例应定位到各自旋转后的填充，不误选同句柄的兄弟图元。"""
+    doc = ezdxf.new()
+    doc.layers.add("OUTER", color=2)
+    doc.layers.add("INNER", color=3)
+    doc.layers.get("OUTER").off()
+    inner = doc.blocks.new("tile")
+    fill = inner.add_hatch(dxfattribs={"layer": "INNER"})
+    fill.paths.add_polyline_path([(0, 0), (4, 0), (4, 2), (0, 2)], is_closed=True)
+    fill.set_gradient(name="SPHERICAL")
+    group = doc.blocks.new("group")
+    for x in (0, 20):
+        group.add_blockref("tile", (x, 0))
+    top = doc.modelspace().add_blockref("group", (100, 200), dxfattribs={"layer": "OUTER", "rotation": 90})
+    result = preview(doc, tmp_path, include_hidden=True)
+    by_id = {entity.id: entity for entity in result.entities}
+    assert result.report.approximate_counts == {"GRADIENT_AS_SOLID": 2}
+    assert len(result.report.objects) == 2
+    for i, item in enumerate(result.report.objects):
+        assert item.path == f"{top.dxf.handle}/{i + 1}/1"
+        assert item.handle == top.dxf.handle and item.kind == "HATCH"
+        assert item.layers == ("INNER", "OUTER") and item.location == "entity"
+        assert by_id[item.path].bounds.min == pytest.approx((98, 200 + i * 20))
+        assert by_id[item.path].bounds.max == pytest.approx((100, 204 + i * 20))
+
+
+def test_diagnostic_ranges_and_limit(tmp_path):
+    """仅保留可验证的世界坐标范围，无限线不猜坐标，截断时总数不变。"""
+    doc = ezdxf.new()
+    part = doc.blocks.new("leaders")
+    part.add_leader([(1, 2), (5, 8)])
+    top = doc.modelspace().add_blockref("leaders", (10, 20))
+    for i in range(DETAIL_LIMIT + 2):
+        doc.modelspace().add_xline((i, 5), (1, 0))
+    doc.modelspace().add_text("  ")
+    report = preview(doc, tmp_path).report
+    assert report.failed_counts == {"LEADER": 1, "XLINE": DETAIL_LIMIT + 2}
+    assert len(report.objects) == DETAIL_LIMIT and report.omitted_counts == {"failed": 3}
+    assert report.ignored_counts == {"EMPTY_TEXT": 1}
+    first = report.objects[0]
+    assert first.location == "bounds" and first.path == f"{top.dxf.handle}/1"
+    assert first.bounds.min == (11, 22) and first.bounds.max == (15, 28)
+    assert all(item.location == "source" and item.bounds is None for item in report.objects[1:])
 
 
 def test_wipeout_order(tmp_path):

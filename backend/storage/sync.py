@@ -20,7 +20,46 @@ from sqlalchemy.schema import (
     SetTableComment,
 )
 
-from backend.storage.schema import Base
+from uuid_utils.compat import uuid7
+
+from backend.storage.schema import Base, DrawingScope, ProjectRoom
+
+
+def sync_room_scopes(conn: Connection) -> None:
+    """在同一事务中把旧单房间归入默认分组，保留原始编号、审计信息、版本和快照。"""
+    rooms = ProjectRoom.__table__
+    groups = DrawingScope.__table__
+    inspector = inspect(conn)
+    if not inspector.has_table(rooms.name) or "scope_id" in {c["name"] for c in inspector.get_columns(rooms.name)}:
+        return
+    groups.create(conn, checkfirst=True)
+    conn.exec_driver_sql("ALTER TABLE b_project_rooms ADD COLUMN scope_id UUID")
+    # 旧约束保证每份主图至多一条记录。逐条生成独立 UUIDv7，避免数据库版本依赖。
+    for row in conn.execute(select(rooms)).mappings():
+        snapshot = row.snapshot
+        scope_id = uuid7()
+        conn.execute(groups.insert().values(
+            id=scope_id, project_id=row.project_id, file_id=row.file_id, version=1,
+            floor="未指定楼层", zone="默认区域", scheme="方案 A",
+            created_by=row.created_by, updated_by=row.updated_by,
+            basis={
+                "unit": snapshot["scope"]["unit"], "calibration": snapshot["scope"].get("calibration"),
+                "to_mm": snapshot["to_mm"], "to_source": snapshot["to_source"],
+            },
+        ))
+        # 使用原生更新避免触发 ORM 的更新时间默认值。
+        conn.execute(text("UPDATE b_project_rooms SET scope_id=:scope WHERE id=:room"), {"scope": scope_id, "room": row.id})
+    conn.exec_driver_sql("ALTER TABLE b_project_rooms ALTER COLUMN scope_id SET NOT NULL")
+    for fk in rooms.foreign_key_constraints:
+        if "scope_id" in fk.columns:
+            conn.execute(AddConstraint(fk, isolate_from_table=False))
+    for index in rooms.indexes:
+        index.create(conn, checkfirst=True)
+    # 只解除旧版项目与文件二列唯一约束，不触碰主键或其他自定义约束。
+    for constraint in inspect(conn).get_unique_constraints(rooms.name):
+        if constraint["column_names"] == ["project_id", "file_id"]:
+            name = conn.dialect.identifier_preparer.quote(constraint["name"])
+            conn.exec_driver_sql(f"ALTER TABLE b_project_rooms DROP CONSTRAINT {name}")
 
 
 def _add_column(conn: Connection, column: Column) -> None:
@@ -50,6 +89,8 @@ def _add_column(conn: Connection, column: Column) -> None:
 
 def sync_tables(conn: Connection, metadata: MetaData) -> None:
     """检查 ORM 管理的表，保留额外列和表，补建缺失结构。"""
+    if metadata is Base.metadata:
+        sync_room_scopes(conn)
     inspector = inspect(conn)
     existing = sorted(set(inspector.get_table_names()).intersection(metadata.tables))
     if not existing:

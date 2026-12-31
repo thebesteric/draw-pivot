@@ -34,9 +34,9 @@ class ProjectService:
         """仅允许项目所有者和具有编辑角色的成员修改项目。"""
         return project.owner_id == self.user_id or role == "editor"
 
-    async def require_access(self, project_id: UUID, *, write: bool = False):
-        """校验项目可见性，写操作还需锁定项目并核对编辑权限。"""
-        row = await self.projects.accessible(project_id, self.user_id, lock=write)
+    async def require_access(self, project_id: UUID, *, write: bool = False, lock: bool = True):
+        """写入默认锁定项目，耗时计算前允许只预检编辑权限，提交时仍须加锁复核。"""
+        row = await self.projects.accessible(project_id, self.user_id, lock=write and lock)
         # 对无权访问的用户隐藏私有项目是否存在。
         if row is None:
             raise NotFound("PROJECT_NOT_FOUND", "Project not found or inaccessible.")

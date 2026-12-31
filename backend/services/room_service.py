@@ -1,0 +1,222 @@
+from datetime import UTC, datetime
+from math import isclose
+from uuid import UUID
+
+from anyio import to_thread
+from shapely import Polygon, STRtree
+from shapely.errors import GEOSException
+
+from backend.domain.room import RoomResult, RoomScope, RoomShape
+from backend.domain.room_recognition import RoomError, analyze
+from backend.schemas.room import GroupBasis, GroupEdit, GroupInput, GroupView, Overlap, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
+from backend.services.cad_service import CadService
+from backend.services.errors import Conflict, InvalidMaterial, NotFound
+from backend.services.preview_cache import PreviewCache
+from backend.storage.preview_cache import CachedPreview
+from backend.storage.schema import DrawingScope, ProjectRoom
+
+
+def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope, shape: RoomShape | None) -> RoomResult:
+    """在线程中提取选区证据并分析，隔离几何引擎的内部错误。"""
+    if entry.drawing.report.source_sha256 != scope.sha256:
+        raise Conflict("ROOM_STALE", "Drawing checksum has changed.")
+    try:
+        return analyze(scope, cache.room_index(entry).collect(scope), shape)
+    except RoomError as exc:
+        raise InvalidMaterial(str(exc), "Invalid room analysis input.") from exc
+    except (GEOSException, ArithmeticError, ValueError) as exc:
+        raise InvalidMaterial("ROOM_BOUNDARY", "Room geometry cannot be evaluated.") from exc
+
+
+def detail(row: ProjectRoom) -> RoomDetail:
+    """把持久化快照还原为可独立编辑的房间。"""
+    return RoomDetail(id=row.id, group_id=row.scope_id, version=row.version, result=RoomResult.model_validate(row.snapshot))
+
+
+def require_group(groups: dict[UUID, DrawingScope], group_id: UUID | None) -> DrawingScope:
+    """只接受当前项目当前文件实际包含的分组编号。"""
+    if group_id not in groups:
+        raise NotFound("SCOPE_NOT_FOUND", "Drawing group not found.")
+    return groups[group_id]
+
+
+def same_plan(group: DrawingScope, target: DrawingScope | GroupInput) -> bool:
+    """区域边界不能隔离同层同方案的重复面积，独立楼层及备选方案互不干扰。"""
+    return (group.floor, group.scheme) == (target.floor, target.scheme)
+
+
+def clear_empty_basis(group: DrawingScope, rows, room_id: UUID) -> None:
+    """最后一个房间移走后释放分组比例，后续可使用新标定。"""
+    if not any(r.id != room_id and r.group_id == group.id for r in rows):
+        group.basis = None
+
+
+def groups_overlap(moving, others) -> bool:
+    """分组跨楼层或方案移动时通过空间索引筛选，接触墙边不计为重叠。"""
+    tree = STRtree([Polygon(r.shape["boundary"]) for r in others])
+    for row in moving:
+        polygon = Polygon(row.shape["boundary"])
+        if any(polygon.relate_pattern(tree.geometries[i], "T********") for i in tree.query(polygon)):
+            return True
+    return False
+
+
+def find_overlaps(result: RoomResult, others) -> list[Overlap]:
+    """在共同的源图坐标求交集，排除自身及共墙接触，按当前房间比例展示重叠面积。"""
+    target = Polygon(result.shape.boundary)
+    conflicts = []
+    for row in others:
+        candidate = Polygon(row.shape["boundary"])
+        if target.intersects(candidate):
+            area = target.intersection(candidate).area * result.to_mm[0] ** 2
+            if area > 0:
+                conflicts.append(Overlap(id=row.id, version=row.version, name=row.shape["name"], area_mm2=area))
+    return conflicts
+
+
+class RoomService:
+    """负责主图版本、项目权限和房间确认的事务边界。"""
+
+    def __init__(self, cad: CadService):
+        """复用 CAD 原件校验、预览缓存及请求级数据库会话。"""
+        self.cad = cad
+        self.workspace = cad.workspace
+        self.repo = self.workspace.repo
+
+    async def _main(self, project_id: UUID, file_id: UUID) -> bool:
+        """在判定主图状态前校验文件归属，避免通过返回信息泄漏其他项目。"""
+        _, file = await self.workspace.resolve_file(project_id, file_id)
+        if file.category != "main_dwg" or not file.original_name.lower().endswith(".dwg"):
+            raise InvalidMaterial("ROOM_MAIN", "Room analysis requires a main DWG.")
+        return await self.repo.current_main(project_id) == file_id
+
+    async def catalog(self, project_id: UUID, file_id: UUID) -> RoomCatalog:
+        """读取文件版本下的轻量目录，历史主图也可以独立查阅。"""
+        current = await self._main(project_id, file_id)
+        groups = await self.repo.room_groups(project_id, file_id)
+        return RoomCatalog(
+            current=current,
+            groups=[GroupView.model_validate(group, from_attributes=True) for group in groups],
+            rooms=await self.repo.room_summaries(project_id, file_id),
+        )
+
+    async def _room(self, project_id: UUID, file_id: UUID, room_id: UUID) -> ProjectRoom:
+        """按完整归属链读取房间，跨主图的房间编号也视为不存在。"""
+        row = await self.repo.room(project_id, file_id, room_id)
+        if not row:
+            raise NotFound("ROOM_NOT_FOUND", "Room not found.")
+        return row
+
+    async def read(self, project_id: UUID, file_id: UUID, room_id: UUID) -> RoomDetail:
+        """仅在查看或编辑指定房间时读取完整证据。"""
+        await self._main(project_id, file_id)
+        return detail(await self._room(project_id, file_id, room_id))
+
+    async def _lock(self, project_id: UUID, file_id: UUID):
+        """上传、房间与分组写入共用项目锁，保证权限和重叠检测与最终提交一致。"""
+        project, _ = await self.workspace.projects.require_access(project_id, write=True)
+        self.workspace.ensure_open(project)
+        if not await self._main(project_id, file_id):
+            raise Conflict("ROOM_STALE", "A newer main drawing exists.")
+        project.last_activity_at = datetime.now(UTC)
+        return {group.id: group for group in await self.repo.room_groups(project_id, file_id)}
+
+    async def save_group(self, project_id: UUID, file_id: UUID, data: GroupInput, group_id: UUID | None = None) -> GroupView:
+        """新增或改名一个分组，禁止重名及改名时静默引入跨组重叠。"""
+        groups = await self._lock(project_id, file_id)
+        target = (data.floor, data.zone, data.scheme)
+        if any(g.id != group_id and (g.floor, g.zone, g.scheme) == target for g in groups.values()):
+            raise Conflict("SCOPE_EXISTS", "Drawing group already exists.")
+        if group_id is None:
+            group = DrawingScope(project_id=project_id, file_id=file_id, version=1, **data.model_dump())
+            self.repo.add(group)
+        else:
+            group = require_group(groups, group_id)
+            if not isinstance(data, GroupEdit) or group.version != data.expected_version:
+                raise Conflict("SCOPE_CONFLICT", "Drawing group changed.")
+            if (group.floor, group.scheme) != (data.floor, data.scheme):
+                rows = await self.repo.room_summaries(project_id, file_id)
+                others = [r for r in rows if r.group_id != group_id and same_plan(groups[r.group_id], data)]
+                if others and await to_thread.run_sync(groups_overlap, [r for r in rows if r.group_id == group_id], others):
+                    raise Conflict("SCOPE_OVERLAP", "Moving this group introduces overlapping rooms.")
+            group.floor, group.zone, group.scheme = target
+            group.version += 1
+        await self.workspace.db.flush()
+        result = GroupView.model_validate(group, from_attributes=True)
+        await self.workspace.db.commit()
+        return result
+
+    async def delete_group(self, project_id: UUID, file_id: UUID, group_id: UUID, version: int) -> None:
+        """只允许移除当前版本的空分组，不级联删除房间。"""
+        groups = await self._lock(project_id, file_id)
+        group = require_group(groups, group_id)
+        if group.version != version:
+            raise Conflict("SCOPE_CONFLICT", "Drawing group changed.")
+        if any(r.group_id == group_id for r in await self.repo.room_summaries(project_id, file_id)):
+            raise Conflict("SCOPE_IN_USE", "Drawing group is not empty.")
+        await self.workspace.db.delete(group)
+        await self.workspace.db.commit()
+
+    async def delete_room(self, project_id: UUID, file_id: UUID, room_id: UUID, version: int) -> None:
+        """按房间编号与版本删除指定结果，保留原件及其他房间。"""
+        groups = await self._lock(project_id, file_id)
+        row = await self._room(project_id, file_id, room_id)
+        if row.version != version:
+            raise Conflict("ROOM_CONFLICT", "Room version changed.")
+        rows = await self.repo.room_summaries(project_id, file_id)
+        clear_empty_basis(groups[row.scope_id], rows, room_id)
+        await self.workspace.db.delete(row)
+        await self.workspace.db.commit()
+
+    async def recognize(self, project_id: UUID, file_id: UUID, scope: RoomScope, shape: RoomShape | None = None) -> RoomResult:
+        """仅生成候选，不写入数据库，不在昂贵的解析期间锁定项目。"""
+        if not await self._main(project_id, file_id):
+            raise Conflict("ROOM_STALE", "A newer main drawing exists.")
+        entry, _ = await self.cad.preview(project_id, file_id)
+        return await to_thread.run_sync(evaluate, self.cad.cache, entry, scope, shape)
+
+    async def confirm(self, project_id: UUID, file_id: UUID, request: RoomConfirm, room_id: UUID | None = None) -> RoomChange:
+        """按独立版本确认新增或编辑，重叠确认只能用于已看过的房间版本组合。"""
+        project, _ = await self.workspace.projects.require_access(project_id, write=True, lock=False)
+        self.workspace.ensure_open(project)
+        result = await self.recognize(project_id, file_id, request.scope, request.shape)
+        groups = await self._lock(project_id, file_id)
+        row = await self._room(project_id, file_id, room_id) if room_id else None
+        if (row.version if row else 0) != request.expected_version:
+            raise Conflict("ROOM_CONFLICT", "Room version changed.")
+        if not groups and request.group_id is None:
+            group = DrawingScope(project_id=project_id, file_id=file_id, floor="未指定楼层", zone="默认区域", scheme="方案 A", version=1)
+            self.repo.add(group)
+            await self.workspace.db.flush()
+            groups[group.id] = group
+        else:
+            group = require_group(groups, request.group_id)
+            if group.version != request.group_version:
+                raise Conflict("SCOPE_CONFLICT", "Drawing group changed.")
+        rows = await self.repo.room_summaries(project_id, file_id)
+        others = [r for r in rows if r.id != room_id and same_plan(groups[r.group_id], group)]
+        # 同组多房间必须有一致比例。单房间可以重新标定，空组首次保存时建立坐标系。
+        if group.basis and any(r.group_id == group.id for r in others):
+            if not isclose(group.basis["to_mm"][0], result.to_mm[0], rel_tol=1e-9):
+                raise Conflict("SCOPE_SCALE", "Inconsistent drawing scale.")
+        else:
+            group.basis = GroupBasis(
+                unit=result.scope.unit, calibration=result.scope.calibration, to_mm=result.to_mm, to_source=result.to_source
+            ).model_dump(mode="json")
+        overlaps = await to_thread.run_sync(find_overlaps, result, others)
+        if overlaps and request.acknowledged != {item.id: item.version for item in overlaps}:
+            # 提示阶段不可产生新房间、分组或活动时间的变化。
+            await self.workspace.db.rollback()
+            return RoomChange(overlaps=overlaps)
+        if row is None:
+            row = ProjectRoom(project_id=project_id, file_id=file_id, version=0)
+            self.repo.add(row)
+        elif row.scope_id != group.id:
+            clear_empty_basis(groups[row.scope_id], rows, room_id)
+        row.scope_id = group.id
+        row.version += 1
+        row.snapshot = result.model_dump(mode="json")
+        await self.workspace.db.flush()
+        saved = detail(row)
+        await self.workspace.db.commit()
+        return RoomChange(saved=saved)

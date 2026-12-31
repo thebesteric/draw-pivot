@@ -1,4 +1,4 @@
-"""系统与个人字体的归属、权限、配额和物理文件生命周期。"""
+"""系统、项目与个人字体的归属、权限、配额和物理文件生命周期。"""
 
 from threading import BoundedSemaphore
 from typing import BinaryIO
@@ -15,8 +15,10 @@ from backend.core.config import Settings
 from backend.repositories.font_repository import FontRepository
 from backend.repositories.user_repository import UserRepository
 from backend.schemas.auth import Profile
-from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts
+from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts, ProjectFonts
 from backend.services.errors import Conflict, Forbidden, InvalidMaterial, NotFound, StorageUnavailable, UploadTooLarge
+from backend.services.project_service import ProjectService
+from backend.services.workspace_service import WorkspaceService
 from backend.storage.fonts import FontStore, font_name
 from backend.storage.schema import CadFont, CadFontScope
 
@@ -51,11 +53,15 @@ async def initialize_fonts(db: AsyncSession, settings: Settings) -> None:
 
 
 class FontService:
-    """系统目录仅管理员写入，个人目录只允许认证主体操作本人记录。"""
+    """系统、项目、个人分别校验管理员身份、项目权限和当前账号。"""
 
-    def __init__(self, db: AsyncSession, actor: Profile, settings: Settings, *, personal: bool = False):
+    def __init__(self, db: AsyncSession, actor: Profile, settings: Settings, *, personal: bool = False, project_id: UUID | None = None):
         """目录由服务端路由选择，绝不接受请求传入的目标用户编号。"""
-        if not personal and not actor.is_admin:
+        if personal and project_id is not None:
+            raise InvalidMaterial("FONT_ACCESS", "Ambiguous font library.")
+        self.project_id = project_id
+        self.system = project_id is None and not personal
+        if self.system and not actor.is_admin:
             raise Forbidden("ADMIN_REQUIRED", "Administrator access is required.")
         self.actor = actor
         self.owner = actor.id if personal else None
@@ -63,12 +69,27 @@ class FontService:
         self.repo = FontRepository(db)
         self.store = FontStore(settings)
         self.reader = DwgReader(settings)
-        self.quota = settings.cad_personal_font_mb * 1024 * 1024
+        self.quota = (settings.cad_project_font_mb if project_id else settings.cad_personal_font_mb) * 1024 * 1024
+
+    async def _project_access(self, *, write: bool, lock: bool = True) -> None:
+        """项目只读成员可查看字体，已完成项目禁止变更，耗时试绘结束后再次复核。"""
+        if self.project_id is None:
+            return
+        project, _ = await ProjectService(self.db, self.actor.id).require_access(self.project_id, write=write, lock=lock)
+        if write:
+            WorkspaceService.ensure_open(project)
+
+    async def project_fonts(self) -> ProjectFonts:
+        """列出当前项目的绑定并按项目累计配额，避免暴露成员个人目录。"""
+        await self._project_access(write=False)
+        items = [self._info(scope, font) for scope, font in await self.repo.entries(project_id=self.project_id)]
+        return ProjectFonts(items=items, used_bytes=sum(i.size_bytes for i in items), quota_bytes=self.quota)
 
     async def _authorize(self) -> None:
         """在提交前锁定并复核账号状态和管理权限。"""
+        await self._project_access(write=True)
         actor = await UserRepository(self.db).lock_user(self.actor.id, read=True)
-        if not actor or not actor.is_active or (self.owner is None and not actor.is_admin):
+        if not actor or not actor.is_active or (self.system and not actor.is_admin):
             raise Forbidden("FONT_ACCESS", "Font operation is not allowed.")
 
     @staticmethod
@@ -94,9 +115,7 @@ class FontService:
     async def personal_fonts(self) -> PersonalFonts:
         """统计本人用量，停用的个人字体仍占用配额。"""
         items = await self.list_fonts()
-        return PersonalFonts(
-            items=items, used_bytes=sum(i.size_bytes for i in items if i.scope_type == "USER"), quota_bytes=self.quota
-        )
+        return PersonalFonts(items=items, used_bytes=sum(i.size_bytes for i in items if i.scope_type == "USER"), quota_bytes=self.quota)
 
     def _discard(self, path) -> None:
         """只清理服务端生成的上传副本，清理失败不覆盖已提交的结果。"""
@@ -106,7 +125,11 @@ class FontService:
             logger.warning("清理字体副本失败 actor_id=%s", self.actor.id)
 
     async def upload(self, name: str, stream: BinaryIO, confirmed: bool) -> FontInfo:
-        """先试绘再进入去重事务，相同内容只增加本人归属，不复用他人的授权。"""
+        """先试绘再进入去重事务，相同内容只增加当前目录归属，不复用他人的授权。"""
+        if self.project_id:
+            await self._project_access(write=True, lock=False)
+            # 外部试绘不占用项目锁或数据库连接，写入前必须重新鉴权。
+            await self.db.rollback()
         if not confirmed:
             raise InvalidMaterial("FONT_LICENSE", "Font usage confirmation is required.")
         name = font_name(name)
@@ -119,10 +142,12 @@ class FontService:
             await to_thread.run_sync(self.reader.check_font, temporary, candidate.sha256)
             await self._authorize()
             await self.repo.lock_catalog()
-            current = await self.repo.entries(self.owner)
+            current = await self.repo.entries(self.owner, project_id=self.project_id)
             if any(scope.font_name == name or row.sha256 == candidate.sha256 for scope, row in current):
                 raise Conflict("FONT_EXISTS", "Font already registered in this library.")
-            if self.owner and sum(row.size_bytes for _, row in current) + candidate.size_bytes > self.quota:
+            if not self.system and sum(row.size_bytes for _, row in current) + candidate.size_bytes > self.quota:
+                if self.project_id:
+                    raise UploadTooLarge("PROJECT_FONT_QUOTA", "Project font quota exceeded.")
                 raise UploadTooLarge("FONT_QUOTA", "Personal font quota exceeded.")
             existing = await self.repo.by_digest(candidate.sha256)
             if existing and not existing.is_enabled:
@@ -131,7 +156,7 @@ class FontService:
                 self.db.add(candidate)
                 await self.db.flush()
             font = existing or candidate
-            scope = await self.repo.attach(font, name, self.owner, True)
+            scope = await self.repo.attach(font, name, self.owner, True, self.project_id)
             result = self._info(scope, font)
             await self.db.commit()
             if existing is None:
@@ -148,24 +173,24 @@ class FontService:
 
     async def _locked(self, entry_id: UUID):
         """统一校验修改与删除的范围，不向调用者泄露其他人的记录是否存在。"""
-        await self._authorize()
-        pair = await self.repo.lock(entry_id, self.owner)
+        pair = await self.repo.lock(entry_id, self.owner, self.project_id)
         if pair is None:
             raise NotFound("FONT_NOT_FOUND", "Unknown font.")
         return pair
 
     async def update(self, font_id: UUID, data: FontUpdate) -> FontInfo:
-        """个人开关只影响自己，管理员停用系统文件时也禁止通过个人副本绕过。"""
+        """项目和个人开关只影响本范围，不能绕过管理员对物理文件的全局停用。"""
+        await self._authorize()
         scope, font = await self._locked(font_id)
         if data.is_enabled:
-            if self.owner and not font.is_enabled:
+            if not self.system and not font.is_enabled:
                 raise Forbidden("FONT_BLOCKED", "Font has been disabled globally.")
             if not (scope.license_confirmed or data.license_confirmed):
                 raise InvalidMaterial("FONT_LICENSE", "Font usage confirmation is required.")
             await to_thread.run_sync(self.reader.check_font, self.store.path(font), font.sha256)
             scope.license_confirmed = True
         scope.is_enabled = data.is_enabled
-        if self.owner is None:
+        if self.system:
             font.is_enabled = data.is_enabled
         result = self._info(scope, font)
         await self.db.commit()
@@ -173,9 +198,11 @@ class FontService:
         return result
 
     async def remove(self, font_id: UUID) -> None:
-        """只能移除本人绑定，最后一处引用提交删除后再回收上传副本。"""
-        if self.owner is None:
-            raise Forbidden("FONT_ACCESS", "Personal library required.")
+        """只移除当前个人或项目绑定，最后一处引用提交删除后再回收上传副本。"""
+        if self.system:
+            raise Forbidden("FONT_ACCESS", "Personal or project library required.")
+        # 与上传保持项目、账号、目录、文件的加锁顺序，防止并发上传与最后一次移除互等。
+        await self._authorize()
         await self.repo.lock_catalog()
         scope, font = await self._locked(font_id)
         path = self.store.path(font)
@@ -183,4 +210,4 @@ class FontService:
         await self.db.commit()
         if discard:
             self._discard(path)
-        logger.info("移除个人字体 actor_id=%s scope_id=%s", self.actor.id, font_id)
+        logger.info("移除字体归属 actor_id=%s scope_id=%s", self.actor.id, font_id)

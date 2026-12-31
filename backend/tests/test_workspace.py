@@ -34,6 +34,32 @@ def test_local_storage(tmp_path):
 
 
 @requires_db
+def test_file_category_filter(monkeypatch, tmp_path):
+    """同一格式可用于不同用途，筛选依据上传类别而非扩展名。"""
+    monkeypatch.setenv("FILE_STORAGE_ROOT", str(tmp_path))
+    asyncio.run(check_file_category_filter(monkeypatch))
+
+
+async def check_file_category_filter(monkeypatch):
+    """验证跨页筛选、全部类别的计数与项目可见性。"""
+    async with project_api(monkeypatch) as (owner, other, _, _):
+        project = (await owner.post(PROJECTS, json={"name": "分类测试"})).json()["data"]
+        path = f"{PROJECTS}/{project['id']}"
+        files = path + "/files"
+        for category in ("document", "document", "supplement"):
+            result = await owner.post(files, files={"file": ("说明.md", b"# Notes")}, data={"category": category})
+            assert result.status_code == 201
+        first = (await owner.get(files + "?page_size=1")).json()["data"]
+        assert first["total"] == 3 and first["items"][0]["category"] == "supplement"
+        second = (await owner.get(files + "?category=document&page_size=1&page=2")).json()["data"]
+        assert second["total"] == 2 and second["items"][0]["category"] == "document"
+        assert (await owner.get(files + "?category=render")).json()["data"]["total"] == 0
+        assert (await owner.get(path)).json()["data"]["material_counts"] == {"document": 2, "supplement": 1}
+        assert (await other.get(files + "?category=document")).status_code == 404
+        assert (await owner.get(files + "?category=unknown")).status_code == 422
+
+
+@requires_db
 def test_workspace(monkeypatch, tmp_path):
     """验证同名文件保留、消息去重、附件定位、历史分页和权限隔离。"""
     monkeypatch.setenv("FILE_STORAGE_ROOT", str(tmp_path))

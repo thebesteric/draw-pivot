@@ -63,20 +63,24 @@ class FontStore:
         return path
 
     def sources(self, rows: Iterable[tuple[CadFontScope, CadFont]]) -> dict[str, tuple[str, str, str] | None]:
-        """按个人优先的目录顺序合并，停用个人项时允许同名系统字体接替。"""
+        """按项目、个人、系统的顺序匹配，停用项由后续同名可用字体接替。"""
         sources = {}
+        disabled = {}
         for scope, font in rows:
             name = scope.font_name
             if sources.get(name):
                 continue
             if not scope.is_enabled or not font.is_enabled:
-                sources.setdefault(name, None)
+                # 停用项不能抢占有效字体的匹配顺序，尤其是省略扩展名的同名 SHX / TTF。
+                disabled[name] = None
                 continue
             try:
                 path = self.path(font)
             except StorageUnavailable:
                 path = self.local / ".invalid"
             sources[name] = (str(path), font.sha256, scope.scope_type)
+        for name in disabled:
+            sources.setdefault(name, None)
         return sources
 
     def discover(self, known: set[str]) -> list[dict]:

@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { clearPreviewCache } from './previewCache'
 import type { Resource, User } from '../types/rbac'
 
 const options = { baseURL: '/api/v1', timeout: 10000 }
@@ -20,7 +21,7 @@ interface ApiResult<T> {
 for (const client of [api, authApi]) {
   client.interceptors.response.use((response) => {
     // 鉴权下载直接返回原件字节，其他接口仍按统一结果模型解析。
-    if (response.config.responseType === 'blob' && response.data instanceof Blob) return response
+    if (response.status === 304 || (response.config.responseType === 'blob' && response.data instanceof Blob)) return response
     const result: ApiResult<unknown> = response.data
     if (result?.succeed !== true) {
       throw new axios.AxiosError('The API request failed.', 'ERR_BAD_RESPONSE', response.config, response.request, response)
@@ -60,6 +61,7 @@ function saveTokens(tokens: Tokens) {
 
 /** 清除本地凭据，使此前正在处理的刷新结果作废。 */
 function clearTokens() {
+  clearPreviewCache()
   sessionVersion += 1
   accessToken = undefined
   refreshing = undefined

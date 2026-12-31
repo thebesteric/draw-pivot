@@ -2,7 +2,7 @@
 
 from uuid import UUID
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import case, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.storage.schema import CadFont, CadFontScope
@@ -20,31 +20,33 @@ class FontRepository:
         await self.db.execute(text("SELECT pg_advisory_xact_lock(hashtext('draw-pivot:font-catalog'))"))
 
     @staticmethod
-    def _owner(user_id: UUID | None):
-        """只允许查询明确的系统范围或本人范围，禁止空用户匹配预留项目范围。"""
+    def _owner(user_id: UUID | None, project_id: UUID | None = None):
+        """管理操作只允许命中单一归属，项目与个人绑定不能互相修改。"""
+        if project_id is not None:
+            return (CadFontScope.scope_type == "PROJECT") & (CadFontScope.project_id == project_id)
         if user_id is None:
             return CadFontScope.scope_type == "SYSTEM"
         return (CadFontScope.scope_type == "USER") & (CadFontScope.user_id == user_id)
 
-    async def entries(self, user_id: UUID | None = None, *, include_system: bool = False):
-        """个人绑定排在前面，永远不返回其他账号的私有记录。"""
-        owner = self._owner(user_id)
+    async def entries(self, user_id: UUID | None = None, *, project_id: UUID | None = None, include_system: bool = False):
+        """预览按项目、当前用户、系统排序，管理接口只传目标目录。"""
+        owner = self._owner(user_id, project_id)
+        if project_id and user_id:
+            owner = or_(owner, self._owner(user_id))
+        priority = case({"PROJECT": 0, "USER": 1}, value=CadFontScope.scope_type, else_=2)
         if include_system:
             owner = or_(owner, self._owner(None))
         query = (
-            select(CadFontScope, CadFont)
-            .join(CadFont, CadFont.id == CadFontScope.font_id)
-            .where(owner)
-            .order_by(CadFontScope.scope_type.desc(), CadFontScope.font_name)
+            select(CadFontScope, CadFont).join(CadFont, CadFont.id == CadFontScope.font_id).where(owner).order_by(priority, CadFontScope.font_name)
         )
         return (await self.db.execute(query)).all()
 
-    async def lock(self, entry_id: UUID, user_id: UUID | None):
+    async def lock(self, entry_id: UUID, user_id: UUID | None, project_id: UUID | None = None):
         """在同一查询中校验归属并锁定绑定与物理文件。"""
         query = (
             select(CadFontScope, CadFont)
             .join(CadFont, CadFont.id == CadFontScope.font_id)
-            .where(CadFontScope.id == entry_id, self._owner(user_id))
+            .where(CadFontScope.id == entry_id, self._owner(user_id, project_id))
             .with_for_update()
         )
         return (await self.db.execute(query)).one_or_none()
@@ -53,13 +55,14 @@ class FontRepository:
         """跨目录仅按内容摘要复用，绝不依赖上传文件名。"""
         return await self.db.scalar(select(CadFont).where(CadFont.sha256 == digest).with_for_update())
 
-    async def attach(self, font: CadFont, name: str, user_id: UUID | None, confirmed: bool) -> CadFontScope:
+    async def attach(self, font: CadFont, name: str, user_id: UUID | None, confirmed: bool, project_id: UUID | None = None) -> CadFontScope:
         """登记新归属；文件与关系的写入由调用方的同一事务保证。"""
         scope = CadFontScope(
             font_id=font.id,
             font_name=name,
             user_id=user_id,
-            scope_type="USER" if user_id else "SYSTEM",
+            project_id=project_id,
+            scope_type="PROJECT" if project_id else "USER" if user_id else "SYSTEM",
             license_confirmed=confirmed,
             is_enabled=True,
         )
@@ -71,9 +74,7 @@ class FontRepository:
         """只回收失去最后一处引用的上传文件，预置字体不受个人清理影响。"""
         await self.db.delete(scope)
         await self.db.flush()
-        count = await self.db.scalar(
-            select(func.count()).select_from(CadFontScope).where(CadFontScope.font_id == font.id)
-        )
+        count = await self.db.scalar(select(func.count()).select_from(CadFontScope).where(CadFontScope.font_id == font.id))
         if count or font.source != "upload":
             return False
         await self.db.delete(font)

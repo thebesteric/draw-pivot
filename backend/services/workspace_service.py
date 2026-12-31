@@ -7,8 +7,15 @@ from anyio import to_thread
 from uuid_utils.compat import uuid7
 
 from backend.repositories.workspace_repository import WorkspaceRepository
-from backend.schemas.project import Page, Pagination
-from backend.schemas.workspace import FileCategory, MessageCreate, MessageHistory, MessageView, ProjectFileView
+from backend.schemas.project import Page
+from backend.schemas.workspace import (
+    FileCategory,
+    MessageCreate,
+    MessageHistory,
+    MessageView,
+    ProjectFileQuery,
+    ProjectFileView,
+)
 from backend.services.errors import Conflict, InvalidMaterial, NotFound, StorageUnavailable
 from backend.services.project_service import ProjectService
 from backend.storage.files import LocalFileStore
@@ -61,21 +68,26 @@ class WorkspaceService:
             self.store.discard(path)
             raise
 
-    async def list_files(self, project_id: UUID, pagination: Pagination) -> Page[ProjectFileView]:
-        """校验可见性后分页展示项目资料，隐藏内部存储键。"""
+    async def list_files(self, project_id: UUID, query: ProjectFileQuery) -> Page[ProjectFileView]:
+        """校验项目权限后返回指定类别的原件及匹配总数，隐藏内部存储键。"""
+        # 即使分类为空也必须先验证访问权限，防止通过数量探测私有项目。
         await self.projects.require_access(project_id)
-        rows, total = await self.repo.list_files(project_id, pagination.page, pagination.page_size)
+        rows, total = await self.repo.list_files(project_id, query.page, query.page_size, category=query.category)
         return Page[ProjectFileView](
             items=[ProjectFileView.model_validate(file) for (file,) in rows],
             total=total,
-            page=pagination.page,
-            page_size=pagination.page_size,
+            page=query.page,
+            page_size=query.page_size,
         )
 
-    async def download(self, project_id: UUID, file_id: UUID) -> tuple[Path, str]:
-        """下载原件时沿用与预览一致的访问检查。"""
+    async def download(self, project_id: UUID, file_id: UUID) -> tuple[Path, str, str]:
+        """先核验读取权限，再给同一原件生成用于浏览器条件请求的版本标识。"""
         path, file = await self.resolve_file(project_id, file_id)
-        return path, file.original_name
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            raise StorageUnavailable("STORAGE_UNAVAILABLE", "File is unavailable.") from exc
+        return path, file.original_name, f'"{file.id}-{file.sha256}-{stat.st_mtime_ns}-{stat.st_ctime_ns}"'
 
     async def resolve_file(self, project_id: UUID, file_id: UUID) -> tuple[Path, ProjectFile]:
         """核对文件归属和存储元数据，只返回授权项目的原始文件。"""

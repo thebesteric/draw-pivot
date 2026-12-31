@@ -14,4 +14,4 @@ class DimensionParser:
         for count, child in enumerate(obj.virtual_entities(), 1):
             ctx.child(child, str(count))
         if not count:
-            ctx.diagnostics.failed[ctx.kind] += 1
+            ctx.diagnostics.fail("EMPTY_DIMENSION")

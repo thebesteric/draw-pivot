@@ -3,19 +3,52 @@ from uuid import UUID
 from sqlalchemy import select, tuple_
 
 from backend.repositories.base import Repository
-from backend.storage.schema import Message, MessageFile, ProjectFile
+from backend.storage.schema import DrawingScope, Message, MessageFile, ProjectFile, ProjectRoom
 
 
 class WorkspaceRepository(Repository):
     """按项目隔离资料与对话查询，并批量加载消息引用的原件。"""
 
-    async def list_files(self, project_id: UUID, page: int, page_size: int):
-        """按上传时间倒序返回项目资料及总数。"""
+    async def current_main(self, project_id: UUID) -> UUID | None:
+        """和资料列表排序一致，补充附件不切换活动主图。"""
+        statement = (
+            select(ProjectFile.id)
+            .where(ProjectFile.project_id == project_id, ProjectFile.category == "main_dwg")
+            .order_by(ProjectFile.created_at.desc(), ProjectFile.id.desc())
+            .limit(1)
+        )
+        return await self.db.scalar(statement)
+
+    async def room(self, project_id: UUID, file_id: UUID, room_id: UUID) -> ProjectRoom | None:
+        """以项目、文件和房间三个编号读取唯一的完整快照。"""
+        return await self.db.scalar(select(ProjectRoom).where(
+            ProjectRoom.project_id == project_id, ProjectRoom.file_id == file_id, ProjectRoom.id == room_id
+        ))
+
+    async def room_groups(self, project_id: UUID, file_id: UUID) -> list[DrawingScope]:
+        """按创建顺序列出指定版本的分组，保留尚未分配房间的空组。"""
+        stmt = select(DrawingScope).where(DrawingScope.project_id == project_id, DrawingScope.file_id == file_id)
+        return list(await self.db.scalars(stmt.order_by(DrawingScope.id)))
+
+    async def room_summaries(self, project_id: UUID, file_id: UUID):
+        """只投影轮廓和统计字段，避免批量加载墙线及标定证据。"""
+        r = ProjectRoom
+        stmt = (
+            select(r.id, r.scope_id.label("group_id"), r.version, r.snapshot["shape"].label("shape"), r.snapshot["area_mm2"].label("area_mm2"))
+            .where(r.project_id == project_id, r.file_id == file_id)
+            .order_by(r.id)
+        )
+        return (await self.db.execute(stmt)).mappings().all()
+
+    async def list_files(self, project_id: UUID, page: int, page_size: int, *, category: str | None = None):
+        """在统计和分页前限定项目及资料类别，避免只过滤当前页。"""
         statement = (
             select(ProjectFile)
             .where(ProjectFile.project_id == project_id)
             .order_by(ProjectFile.created_at.desc(), ProjectFile.id.desc())
         )
+        if category is not None:
+            statement = statement.where(ProjectFile.category == category)
         return await self.page(statement, page, page_size)
 
     async def files(self, project_id: UUID, ids: list[UUID]) -> list[ProjectFile]:

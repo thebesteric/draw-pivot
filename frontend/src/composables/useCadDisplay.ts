@@ -20,7 +20,10 @@ export function useCadDisplay(data: Ref<Drawing | undefined>) {
     solo.value = ''
     definitions.value = false
   }
-  watch(data, resetLayers)
+  watch(data, (next, prior) => {
+    // 同一原件后台更新字形时沿用临时显隐和单独查看状态。
+    if (!next || !prior || next.report.source_sha256 !== prior.report.source_sha256) resetLayers()
+  })
 
   /** 单独查看以有效图层为准，退出时保留之前的所有勾选。 */
   function isolate(name: string) {

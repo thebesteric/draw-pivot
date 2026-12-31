@@ -18,6 +18,17 @@ const pens = drawing.styles.map(({ color, weight_mm, dashes, font }, id) => ({
   fontStyle: font?.italic ? 'italic' : undefined,
 }))
 
+/** 竖排回退时按字格中心放置每列，与服务端使用同一附着点和列距。 */
+function columns(entity: CadEntity) {
+  const lines = entity.text?.split('\n') ?? []
+  const style = drawing.styles[entity.style_id].font!
+  const width = 1 + (lines.length - 1) * 1.25
+  const height = lines.reduce((max, line) => Math.max(max, Array.from(line).length), 0)
+  const left = { start: 0, middle: -width / 2, end: -width }[style.anchor]
+  const top = { alphabetic: -1, central: -height / 2, 'text-before-edge': 0, 'text-after-edge': -height }[style.baseline]
+  return lines.map((line, index) => ({ line, x: left + (lines.length - index - 1) * 1.25 + 0.5 + 'em', y: top + 'em' }))
+}
+
 /** 多行文字按附着点调整首行位置，其余行按同一行距向下排列。 */
 function offset(entity: CadEntity) {
   const lines = entity.text?.split('\n').length ?? 1
@@ -74,7 +85,13 @@ function pathStyle(entity: CadEntity) {
         :style="pens[entity.style_id]" :transform="'translate(' + entity.bounds.min.join(' ') + ') rotate(' + entity.angle + ')'">
         <CadGlyphRun v-if="drawing.runs[entity.id]" :run="drawing.runs[entity.id]" :height="entity.height ?? 1"
           :width="drawing.styles[entity.style_id].font?.width ?? 1" />
-        <text :text-anchor="drawing.styles[entity.style_id].font?.anchor"
+        <text v-if="drawing.styles[entity.style_id].font?.vertical" writing-mode="vertical-rl" text-orientation="upright"
+          dominant-baseline="central" :font-size="entity.height ?? undefined"
+          :style="{ display: drawing.runs[entity.id] ? 'var(--fallback-display, none)' : undefined }"
+          :transform="'scale(' + (drawing.styles[entity.style_id].font?.width ?? 1) + ' -1)'">
+          <tspan v-for="(column, index) in columns(entity)" :key="index" :x="column.x" :y="column.y">{{ column.line || ' ' }}</tspan>
+        </text>
+        <text v-else :text-anchor="drawing.styles[entity.style_id].font?.anchor"
           :dominant-baseline="drawing.styles[entity.style_id].font?.baseline"
           :style="{ display: drawing.runs[entity.id] ? 'var(--fallback-display, none)' : undefined }"
           :transform="'scale(' + (drawing.styles[entity.style_id].font?.width ?? 1) + ' -1)'"

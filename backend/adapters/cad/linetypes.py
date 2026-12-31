@@ -9,7 +9,7 @@ from ezdxf.path import Path
 
 from backend.domain.cad import EntityStyle, FontStyle, LineLabel
 
-from .inspector import Diagnostics
+from .inspector import ObjectDiagnostics
 
 
 def read_labels(tags: Tags, font: Callable[[str], tuple[FontStyle, float]]) -> tuple[LineLabel, ...]:
@@ -63,11 +63,11 @@ def scaled_labels(labels: tuple[LineLabel, ...], scale: float) -> tuple[LineLabe
     )
 
 
-def place_labels(path: Path, style: EntityStyle, diagnostics: Diagnostics) -> list[tuple[int, float, float, float]]:
+def place_labels(path: Path, style: EntityStyle, diagnostics: ObjectDiagnostics) -> list[tuple[int, float, float, float]]:
     """按累计弧长定位标记并沿切线旋转，保留原始曲线供 SVG 描边和拾取。"""
     period = sum(style.dashes)
     if not math.isfinite(period) or period <= 0 or path.has_sub_paths:
-        diagnostics.approximate["COMPLEX_LINETYPE"] += 1
+        diagnostics.approximate("COMPLEX_LINETYPE")
         return []
     marks = []
     positions = [label.phase for label in style.labels]
@@ -79,14 +79,14 @@ def place_labels(path: Path, style: EntityStyle, diagnostics: Diagnostics) -> li
             continue
         end = start + length
         # 在分配位置数组之前估算重复次数，极小周期不能耗尽预览资源。
-        if not math.isfinite(end) or end / period * len(positions) > diagnostics.remaining_marks:
-            diagnostics.approximate["LINE_LABEL_LIMIT"] += 1
+        if not math.isfinite(end) or end / period * len(positions) > diagnostics.summary.remaining_marks:
+            diagnostics.approximate("LINE_LABEL_LIMIT")
             return []
         ux, uy = dx / length, dy / length
         for i, label in enumerate(style.labels):
             while positions[i] < end:
-                if len(marks) >= diagnostics.remaining_marks:
-                    diagnostics.approximate["LINE_LABEL_LIMIT"] += 1
+                if len(marks) >= diagnostics.summary.remaining_marks:
+                    diagnostics.approximate("LINE_LABEL_LIMIT")
                     return []
                 along = positions[i] - start + label.offset[0]
                 normal = label.offset[1]
@@ -94,10 +94,10 @@ def place_labels(path: Path, style: EntityStyle, diagnostics: Diagnostics) -> li
                 y = a.y + uy * along + ux * normal
                 angle = label.rotation + (0 if label.absolute else math.degrees(math.atan2(dy, dx)))
                 if not all(map(math.isfinite, (x, y, angle))):
-                    diagnostics.approximate["COMPLEX_LINETYPE"] += 1
+                    diagnostics.approximate("COMPLEX_LINETYPE")
                     return []
                 marks.append((i, round(x, 8), round(y, 8), round(angle, 6)))
                 positions[i] += period
         start = end
-    diagnostics.remaining_marks -= len(marks)
+    diagnostics.summary.remaining_marks -= len(marks)
     return marks

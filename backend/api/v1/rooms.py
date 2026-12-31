@@ -1,0 +1,101 @@
+from typing import Annotated
+
+from agile.utils import LogHelper
+from agile.web import R
+from fastapi import APIRouter, Depends, Query
+from pydantic import UUID7
+
+from backend.adapters.cad.reader import DwgReader
+from backend.api.v1.workspace import Workspace, preview_cache
+from backend.core.config import Settings, get_settings
+from backend.domain.room import RoomResult, RoomScope
+from backend.schemas.room import GroupEdit, GroupInput, GroupView, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
+from backend.services.cad_service import CadService
+from backend.services.preview_cache import PreviewCache
+from backend.services.room_service import RoomService
+
+router = APIRouter(prefix="/projects/{project_id}/files/{file_id}", tags=["rooms"])
+logger = LogHelper.get_logger(title="[ROOMS]")
+
+
+def room_service(
+    workspace: Workspace, settings: Annotated[Settings, Depends(get_settings)], cache: Annotated[PreviewCache, Depends(preview_cache)]
+) -> RoomService:
+    """注入经过项目授权的工作台和应用级预览缓存。"""
+    return RoomService(CadService(workspace, DwgReader(settings), cache))
+
+
+Rooms = Annotated[RoomService, Depends(room_service)]
+
+
+@router.get("/rooms")
+async def list_rooms(project_id: UUID7, file_id: UUID7, rooms: Rooms) -> R[RoomCatalog]:
+    """列出主图的分组和已确认房间轮廓。"""
+    return R[RoomCatalog].success(data=await rooms.catalog(project_id, file_id))
+
+
+@router.get("/rooms/{room_id}")
+async def get_room(project_id: UUID7, file_id: UUID7, room_id: UUID7, rooms: Rooms) -> R[RoomDetail]:
+    """读取指定房间编辑所需的完整证据。"""
+    return R[RoomDetail].success(data=await rooms.read(project_id, file_id, room_id))
+
+
+@router.post("/rooms/recognize")
+async def recognize_room(project_id: UUID7, file_id: UUID7, scope: RoomScope, rooms: Rooms) -> R[RoomResult]:
+    """每次按选区识别一个候选，不改变任何已保存房间。"""
+    result = await rooms.recognize(project_id, file_id, scope)
+    logger.info("房间识别完成 project_id=%s file_id=%s walls=%s openings=%s", project_id, file_id, len(result.walls), len(result.shape.openings))
+    return R[RoomResult].success(data=result)
+
+
+@router.post("/rooms")
+async def create_room(project_id: UUID7, file_id: UUID7, request: RoomConfirm, rooms: Rooms) -> R[RoomChange]:
+    """新增房间，检测到重叠时等待客户端确认。"""
+    change = await rooms.confirm(project_id, file_id, request)
+    if change.saved:
+        logger.info("新增房间 project_id=%s file_id=%s room_id=%s", project_id, file_id, change.saved.id)
+    return R[RoomChange].success(data=change)
+
+
+@router.put("/rooms/{room_id}")
+async def update_room(project_id: UUID7, file_id: UUID7, room_id: UUID7, request: RoomConfirm, rooms: Rooms) -> R[RoomChange]:
+    """仅更新目标房间，并检查房间与目标分组版本。"""
+    change = await rooms.confirm(project_id, file_id, request, room_id)
+    if change.saved:
+        logger.info("更新房间 project_id=%s room_id=%s version=%s", project_id, room_id, change.saved.version)
+    return R[RoomChange].success(data=change)
+
+
+Version = Annotated[int, Query(ge=1, description="删除目标的当前版本")]
+
+
+@router.delete("/rooms/{room_id}")
+async def delete_room(project_id: UUID7, file_id: UUID7, room_id: UUID7, expected_version: Version, rooms: Rooms) -> R[bool]:
+    """删除单个房间，不修改主图和其他房间。"""
+    await rooms.delete_room(project_id, file_id, room_id, expected_version)
+    logger.info("删除房间 project_id=%s file_id=%s room_id=%s", project_id, file_id, room_id)
+    return R[bool].success(data=True)
+
+
+@router.post("/room-scopes")
+async def create_group(project_id: UUID7, file_id: UUID7, request: GroupInput, rooms: Rooms) -> R[GroupView]:
+    """创建楼层、区域和方案分组。"""
+    group = await rooms.save_group(project_id, file_id, request)
+    logger.info("新增房间分组 project_id=%s group_id=%s", project_id, group.id)
+    return R[GroupView].success(data=group)
+
+
+@router.put("/room-scopes/{group_id}")
+async def update_group(project_id: UUID7, file_id: UUID7, group_id: UUID7, request: GroupEdit, rooms: Rooms) -> R[GroupView]:
+    """更新分组名称，同组房间随分组一起展示。"""
+    group = await rooms.save_group(project_id, file_id, request, group_id)
+    logger.info("更新房间分组 project_id=%s group_id=%s version=%s", project_id, group.id, group.version)
+    return R[GroupView].success(data=group)
+
+
+@router.delete("/room-scopes/{group_id}")
+async def delete_group(project_id: UUID7, file_id: UUID7, group_id: UUID7, expected_version: Version, rooms: Rooms) -> R[bool]:
+    """删除当前主图下没有关联房间的分组。"""
+    await rooms.delete_group(project_id, file_id, group_id, expected_version)
+    logger.info("删除房间分组 project_id=%s group_id=%s", project_id, group_id)
+    return R[bool].success(data=True)

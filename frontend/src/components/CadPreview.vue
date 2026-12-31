@@ -1,23 +1,52 @@
+<script lang="ts">
+import type { Drawing } from '../types/cad'
+
+// 仅复用同一份经过服务端校验的图纸视图，预览数据被淘汰后不再保留它。
+const views = new WeakMap<Drawing, {
+  view?: number[]; hidden: Set<string>; solo: string; original: boolean
+  weights: boolean; linetypes: boolean; definitions: boolean
+}>()
+</script>
+
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { ElIcon } from 'element-plus'
 import { Aim, Close, Crop, FullScreen, Minus, Plus, RefreshLeft, Search } from '@element-plus/icons-vue'
 import { previewDrawing } from '../api/workspace'
+import type { Calibration, DrawingGroup, RoomResult } from '../api/room'
 import { useQuery } from '../composables/useQuery'
 import { useCadViewport } from '../composables/useCadViewport'
 import { useCadDisplay, useCadDashes } from '../composables/useCadDisplay'
 import { useAuth } from '../stores/auth'
-import { fontLabels, type Bounds, type CadEntity } from '../types/cad'
+import { fontLabels, type Bounds, type CadEntity, type DiagnosticObject } from '../types/cad'
 import CadEntities from './CadEntities.vue'
 import CadLayerPanel from './CadLayerPanel.vue'
+import { useFontRefresh } from '../composables/useFontRefresh'
+import ProjectFontButton from './ProjectFontButton.vue'
 import CadFontReport from './CadFontReport.vue'
 
-const props = defineProps<{ projectId: string; fileId: string }>()
+// 仅在查看诊断时加载 Markdown 解析器，避免阻塞底图首次显示。
+const CadDiagnosticReport = defineAsyncComponent(() => import('./CadDiagnosticReport.vue'))
+const RoomManager = defineAsyncComponent(() => import('./RoomManager.vue'))
+const props = defineProps<{ projectId: string; fileId: string; filename: string; main: boolean; writable: boolean }>()
+const room = ref<InstanceType<typeof RoomManager>>()
 const systemFontsOnly = ref(false)
 const uploadResults = ref<string[]>([])
-const { data, loading, error, reload } = useQuery(signal =>
-  previewDrawing(props.projectId, props.fileId, signal, systemFontsOnly.value))
+let forceNext = false
+const { data, loading, error, reload } = useQuery(signal => {
+  const refresh = forceNext
+  forceNext = false
+  return previewDrawing(props.projectId, props.fileId, signal, systemFontsOnly.value, refresh)
+})
+const fontStatus = useFontRefresh(props.projectId, props.fileId, systemFontsOnly, data, error)
 const display = useCadDisplay(data)
+
+/** 重新检测和工具栏刷新共用一次强制请求，不影响后续正常切换。 */
+function refresh() {
+  forceNext = true
+  reload()
+}
+defineExpose({ refresh, loading })
 
 /** 切换来源时取消手动替代字体，查询依赖变化会自动触发一次解析。 */
 function switchFonts(systemOnly: boolean) {
@@ -28,8 +57,8 @@ function switchFonts(systemOnly: boolean) {
 /** 一批字体全部处理完成后只刷新一次，保留部分失败的文件提示。 */
 function applyFonts(messages: string[]) {
   uploadResults.value = messages
-  if (!systemFontsOnly.value) reload()
   switchFonts(false)
+  refresh()
 }
 
 const { original, weights, linetypes, definitions: showDefinitions, definitionCount: definitions, visible, displayVars } = display
@@ -39,9 +68,19 @@ const viewport = { view: visibleBox, ratio, linetypes }
 const pen = computed(() => selected.value && data.value?.styles[selected.value.style_id])
 const unit = ref('')
 const calibration = ref<number>()
+const reference = ref<Calibration>()
 const knownLength = ref<number>()
 const calibrating = ref(false)
-const panel = ref<'report' | 'find' | 'layers'>()
+const panel = ref<'report' | 'find' | 'layers' | 'room'>()
+const focus = shallowRef<{ item: DiagnosticObject; view?: number[]; selected?: CadEntity }>()
+// 水平或垂直范围的矩形没有面积，改用折线描边，避免凭空扩展世界坐标。
+const rangeOutline = computed(() => {
+  const bounds = focus.value?.item.bounds
+  if (!bounds) return ''
+  const [x, y] = bounds.min
+  const [u, v] = bounds.max
+  return x === u || y === v ? 'M' + x + ',' + y + 'L' + u + ',' + v : 'M' + x + ',' + y + 'H' + u + 'V' + v + 'H' + x + 'Z'
+})
 const search = ref('')
 const expanded = ref(false)
 const factors: Record<string, number> = { mm: 1, cm: 10, m: 1000, km: 1000000, in: 25.4, ft: 304.8, yd: 914.4 }
@@ -56,12 +95,6 @@ watch(selected, () => { calibrating.value = false; knownLength.value = undefined
 const storageKey = ['draw-pivot', 'cad', useAuth().user?.id, props.projectId, props.fileId].join(':')
 const report = computed(() => data.value?.report)
 const fontWarnings = computed(() => data.value?.font_dependencies.filter(item => item.status !== 'available').length ?? 0)
-const reasons: Record<string, string> = {
-  EMPTY_ATTRIBUTE: '空属性', INVISIBLE_ATTRIBUTE: '不可见属性', EMPTY_TEXT: '空文字', HIDDEN_POINT: '隐藏点',
-  GRADIENT_AS_SOLID: '渐变以实色显示', PATTERN_OUTLINE: '图案仅显示轮廓', RELATIVE_POINT_SIZE: '相对点大小估算',
-  LINETYPE_AS_SOLID: '未识别的线型按实线显示', COMPLEX_LINETYPE: '复杂线型省略内嵌文字或形状',
-  LINE_LABEL_LIMIT: '线型过密，仅显示线段和间隔',
-}
 watch(visible, entities => {
   if (selected.value && !entities.some(e => e.id === selected.value?.id)) selected.value = undefined
 })
@@ -87,14 +120,40 @@ const candidates = computed(() => {
   return visible.value?.filter(e => box.min.every((v, i) => v <= e.bounds.max[i] && box.max[i] >= e.bounds.min[i])).length
 })
 
-// 只恢复本账号在同一原件上的查看偏好，不在浏览器保存图纸或令牌。
-watch(data, drawing => {
+onBeforeUnmount(() => {
+  if (data.value) views.set(data.value, {
+    view: (focus.value ? focus.value.view : view.value)?.slice(), hidden: new Set(display.hidden.value), solo: display.solo.value,
+    original: original.value, weights: weights.value, linetypes: linetypes.value, definitions: showDefinitions.value,
+  })
+})
+
+// 仅在服务端确认图纸未变时恢复会话内的视图。持久化存储只保留选区及标定。
+watch(data, (drawing, prior) => {
+  // 后台字体刷新保留视口、选区、标定和房间编辑器，按编号重新关联已选实体。
+  if (drawing && prior && drawing.report.source_sha256 === prior.report.source_sha256) {
+    if (selected.value) selected.value = drawing.entities.find(entity => entity.id === selected.value?.id)
+    return
+  }
+  // 重新检测或换图后丢弃旧快照的实例路径和高亮，禁止跨版本定位。
+  focus.value = undefined
+  selected.value = undefined
   if (!drawing) return
-  fit()
+  const previous = views.get(drawing)
+  if (previous) {
+    display.hidden.value = new Set(previous.hidden)
+    display.solo.value = previous.solo
+    original.value = previous.original
+    weights.value = previous.weights
+    linetypes.value = previous.linetypes
+    showDefinitions.value = previous.definitions
+  }
+  if (previous?.view) view.value = previous.view.slice()
+  else fit()
   unit.value = drawing.report.source_unit ?? ''
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) || 'null')
     if (Number.isFinite(saved?.calibration) && saved.calibration > 0) calibration.value = saved.calibration
+    if (typeof saved?.reference?.entity_id === 'string' && saved.reference.length_mm > 0) reference.value = saved.reference
     if (saved && typeof saved.unit === 'string' && (saved.unit === '' || Object.hasOwn(factors, saved.unit)
       || (saved.unit === 'custom' && calibration.value))) unit.value = saved.unit
     const box = saved?.selection
@@ -104,9 +163,11 @@ watch(data, drawing => {
     }
   } catch { /* 存储不可用时仍然支持临时查看。 */ }
 })
-watch([unit, selection, calibration], () => {
+watch([unit, selection, calibration, reference], () => {
   try {
-    localStorage.setItem(storageKey, JSON.stringify({ unit: unit.value, selection: selection.value, calibration: calibration.value }))
+    localStorage.setItem(storageKey, JSON.stringify({
+      unit: unit.value, selection: selection.value, calibration: calibration.value, reference: reference.value,
+    }))
   } catch { /* 隐私模式下仅保留当前页面的状态。 */ }
 })
 
@@ -120,10 +181,32 @@ function size(bounds: Bounds) {
   return bounds.max.map((v, i) => number((v - bounds.min[i]) * (scale.value ?? 1))).join(' × ') + (scale.value ? ' mm' : ' 图形单位')
 }
 
-/** 将已知实际长度除以直线的源图长度，比例只影响此文件的预览读数。 */
+/** 采用分组标定时保留当前选区，只替换源图单位与换算依据。 */
+function applyBasis(value: NonNullable<DrawingGroup['basis']>) {
+  unit.value = value.unit
+  if (value.calibration) {
+    calibration.value = value.to_mm[0]
+    reference.value = value.calibration
+  }
+}
+
+/** 恢复确认记录时同步选区、单位及标定依据，不采用其他主图的坐标。 */
+function restoreRoom(value: RoomResult) {
+  if (value.scope.sha256 !== report.value?.source_sha256) return
+  selection.value = value.scope.selection
+  unit.value = value.scope.unit ?? ''
+  if (value.scope.calibration) {
+    reference.value = value.scope.calibration
+    calibration.value = value.to_mm?.[0]
+  }
+  fit(value.scope.selection)
+}
+
+/** 将已知实际长度除以直线的源图长度，保留可供房间确认时复核的标定依据。 */
 function calibrate() {
   const ratio = (knownLength.value ?? 0) / lineLength.value
-  if (!(ratio > 0 && Number.isFinite(ratio))) return
+  if (!(ratio > 0 && Number.isFinite(ratio)) || !selected.value || !knownLength.value) return
+  reference.value = { entity_id: selected.value.id, length_mm: knownLength.value }
   calibration.value = ratio
   unit.value = 'custom'
   calibrating.value = false
@@ -150,84 +233,146 @@ function focusLabel() {
   fit({ min: [x - radius, y - radius * 0.45], max: [x + radius, y + radius * 0.45] })
 }
 
-/** 切换预检或查找面板，避免浮层遮住交互选区。 */
-function toggle(name: 'report' | 'find' | 'layers') {
+/** 隐藏的父块和定义点也会影响定位，不为查看问题修改用户的图层设置。 */
+function locationHint(item: DiagnosticObject) {
+  if (item.location === 'source') return '仅来源信息，缺少可靠坐标'
+  const solo = display.solo.value
+  if (solo && item.layers[0] !== solo) return '正在单独查看图层 ' + solo + '，请先退出单独查看'
+  const hidden = !solo && item.layers.find(name => display.hidden.value.has(name))
+  if (hidden) return '图层 ' + hidden + ' 已隐藏，请在「图层」中开启'
+  if (item.kind === 'POINT' && item.layers[0].toLowerCase() === 'defpoints' && !showDefinitions.value) {
+    return '请先开启「显示定义点」'
+  }
+  return ''
+}
+
+/** 仅在本次快照中查找完整实例路径。范围没有对应图元时只画虚线框。 */
+function locateDiagnostic(item: DiagnosticObject) {
+  if (locationHint(item) || !report.value?.objects.includes(item)) return
+  const entity = item.location === 'entity' ? visible.value.find(e => e.id === item.path) : undefined
+  const bounds = entity?.bounds ?? item.bounds
+  if (!bounds) return
+  focus.value = { item, view: view.value?.slice(), selected: selected.value }
+  picking.value = false
+  selected.value = entity
+  fit(bounds)
+}
+
+/** 退出诊断时还原进入前的视野和选择，保留原来的报告滚动位置。 */
+function restoreDiagnostic() {
+  if (!focus.value) return
+  view.value = focus.value.view
+  selected.value = focus.value.selected
+  focus.value = undefined
+}
+
+/** 优先退出临时定位，避免同时退出大图。 */
+function escapePanel() {
+  if (panel.value === 'room') {
+    if (picking.value) picking.value = false
+    else room.value?.close()
+    return
+  }
+  if (focus.value) return restoreDiagnostic()
+  panel.value = undefined
+  expanded.value = false
+}
+
+/** 切换诊断、图层或查找面板，避免浮层遮住交互选区。 */
+function toggle(name: 'report' | 'find' | 'layers' | 'room') {
+  if (panel.value === 'room') {
+    room.value?.close()
+    if (panel.value || name === 'room') return
+  }
+  if (focus.value) {
+    restoreDiagnostic()
+    if (name === 'report') return
+  }
   panel.value = panel.value === name ? undefined : name
   picking.value = false
+}
+
+/** 框选过程中暂时收起房间面板，完成后继续使用同一个草稿。 */
+function pickRoom() {
+  if (panel.value !== 'room') panel.value = undefined
+  picking.value = !picking.value
 }
 </script>
 
 <template>
   <div v-if="loading" class="preview-area"><p role="status">正在预检 DWG 并提取图元…</p></div>
   <div v-else-if="error" class="preview-area">
-    <div class="board-intro"><p role="alert">{{ error }}</p><button class="text-action" @click="reload">重试解析</button></div>
+    <div class="board-intro"><p role="alert">{{ error }}</p><button class="text-action" @click="refresh">重试解析</button></div>
   </div>
-  <div v-else-if="data && report" class="cad" :class="{ expanded }" @keydown.esc="panel = undefined; expanded = false">
+  <div v-else-if="data && report" class="cad" :class="{ expanded }" @keydown.esc="escapePanel">
     <div class="cad-tools">
       <button title="放大" aria-label="放大" @click="zoom(0.75)"><ElIcon><Plus /></ElIcon></button>
       <button title="缩小" aria-label="缩小" @click="zoom(4 / 3)"><ElIcon><Minus /></ElIcon></button>
       <button title="适应窗口" aria-label="适应窗口" @click="fit()"><ElIcon><Aim /></ElIcon></button>
-      <button title="框选范围" :aria-pressed="picking" :disabled="!full" @click="panel = undefined; picking = !picking">
+      <button title="框选范围" :aria-pressed="picking" :disabled="!full || !!focus" @click="pickRoom">
         <ElIcon><Crop /></ElIcon>框选
       </button>
+      <button v-if="main" :aria-pressed="panel === 'room'" :disabled="!view || !full" @click="toggle('room')">房间管理</button>
       <button title="查找图元" aria-label="查找图元" :aria-pressed="panel === 'find'" @click="toggle('find')">
         <ElIcon><Search /></ElIcon>
       </button>
       <button title="图层与样式" :aria-pressed="panel === 'layers'" @click="toggle('layers')">图层</button>
       <button title="切换原图配色和统一配色" aria-label="原图配色" :aria-pressed="original" @click="original = !original">原图配色</button>
       <button :class="{ warning: issues.length || fontWarnings }" :aria-pressed="panel === 'report'" @click="toggle('report')">
-        预检{{ issues.length ? ' · ' + issues.length : '' }}{{ fontWarnings ? ' · 字体 ' + fontWarnings : '' }}
+        诊断{{ issues.length ? ' · ' + issues.length : '' }}{{ fontWarnings ? ' · 字体 ' + fontWarnings : '' }}
       </button>
       <button class="expand" :aria-label="expanded ? '退出大图' : '查看大图'" @click="expanded = !expanded">
         <ElIcon><Close v-if="expanded" /><FullScreen v-else /></ElIcon>
       </button>
     </div>
     <div class="canvas" :class="{ 'cad-original': original, 'cad-weights': weights }">
-      <svg v-if="full && view" ref="svg" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking }"
+      <span v-if="fontStatus" class="font-sync" role="status">{{ fontStatus }}</span>
+      <svg v-if="view && (full || focus)" ref="svg" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking }"
         @wheel.prevent="zoom($event.deltaY < 0 ? 0.84 : 1 / 0.84, $event)"
         @pointerdown="begin" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end">
         <!-- 只绑定数值路径和转义后的纯文本。图元沿用源坐标，文字单独恢复朝向。 -->
-        <g transform="scale(1 -1)" :class="{ dense: data.entities.length > 10000 && view[2] > (full.max[0] - full.min[0]) / 3 }">
+        <g transform="scale(1 -1)" :class="{ dense: full && data.entities.length > 10000 && view[2] > (full.max[0] - full.min[0]) / 3 }">
           <!-- 切换原件会重建组件，单份底图只挂载一次，平移与框选无需比对数万个节点。 -->
           <g :class="{ 'hide-definitions': !showDefinitions }" :style="[displayVars, linetypes ? dashVars : {}]">
-            <CadEntities v-memo="[data]" :drawing="data" :viewport="viewport" />
+            <CadEntities :key="data.font_revision" v-memo="[data]" :drawing="data" :viewport="viewport" />
             <use v-if="selected" :href="'#cad-' + selected.id" class="picked" />
           </g>
+          <path v-if="rangeOutline" class="diagnostic-range" vector-effect="non-scaling-stroke" :d="rangeOutline" />
           <rect v-if="area" class="selection" vector-effect="non-scaling-stroke" :x="area.min[0]" :y="area.min[1]"
             :width="area.max[0] - area.min[0]" :height="area.max[1] - area.min[1]" />
         </g>
       </svg>
-      <p v-else>模型空间没有可预览图元，请查看预检报告。</p>
+      <p v-else>模型空间没有可预览图元，请查看诊断报告。</p>
       <div v-if="!visible.length && full && !panel" class="hint">没有可见图元，请在图层中恢复显示</div>
       <div v-else-if="picking" class="hint">拖动框选范围，边界自动吸附</div>
       <div v-else-if="!unit && !panel" class="hint">单位待确认 · 请在下方选择源图单位</div>
-      <aside v-if="panel">
-        <header>{{ panel === 'report' ? '图纸预检' : panel === 'layers' ? '图层与样式' : '定位图元' }}
+      <button v-if="focus" class="restore" @click="restoreDiagnostic">
+        {{ focus.item.bounds ? '仅范围' : '图元' }} #{{ focus.item.path }} · 返回原视野
+      </button>
+      <RoomManager v-if="panel === 'room' && view && report.source_sha256" ref="room"
+        :project-id="projectId" :file-id="fileId" :sha256="report.source_sha256" :writable="writable"
+        :selection="selection" :unit="unit" :calibration="reference" :view="view" :ratio="ratio" :picking="picking"
+        @close="panel = undefined; picking = false" @select="pickRoom" @restore="restoreRoom" @basis="applyBasis" @fit="fit" />
+      <aside v-else-if="panel && panel !== 'room'" v-show="!focus" :class="{ report: panel === 'report' }">
+        <header>{{ panel === 'report' ? '图纸诊断报告' : panel === 'layers' ? '图层与样式' : '定位图元' }}
           <button aria-label="关闭面板" @click="panel = undefined"><ElIcon><Close /></ElIcon></button>
         </header>
         <CadLayerPanel v-if="panel === 'layers'" :display="display" @fit="fit()" />
-        <template v-else-if="panel === 'report'">
-          <p>版本 {{ report.dwg_version }} · 原始单位 {{ report.source_unit ?? '未知' }}</p>
-          <label v-if="definitions"><input v-model="showDefinitions" type="checkbox" /> 显示定义点（{{ definitions }}）</label>
-          <CadFontReport :fonts="data.font_dependencies" :count="fontWarnings" :system-only="systemFontsOnly"
-            @reload="reload" @system="switchFonts" @uploaded="applyFonts" />
-          <div v-if="uploadResults.length" role="status" class="upload-results">
-            <div v-for="(message, index) in uploadResults" :key="index">{{ message }}</div>
-            <button class="text-action" @click="uploadResults = []">收起上传结果</button>
-          </div>
-          <p>布局 {{ report.layouts.join('、') }}</p>
-          <p>共 {{ data.layers.length }} 个图层，可在「图层」中查看及切换。</p>
-          <p>模型空间 <span v-for="(count, kind) in report.entity_counts" :key="kind">{{ kind }} × {{ count }}　</span></p>
-          <p>外部参照 {{ report.dependencies.join('、') || '未发现' }}</p>
-          <p>展开后 <span v-for="(count, kind) in report.rendered_counts" :key="kind">{{ kind }} × {{ count }}　</span></p>
-          <p v-if="report.rendered_counts.HATCH">含 {{ Object.keys(data.patterns).length }} 个图案、{{ Object.keys(data.gradients).length }} 个线性渐变</p>
-          <p v-for="(count, kind) in report.ignored_counts" :key="kind">正常省略 · {{ reasons[kind] ?? kind }} × {{ count }}</p>
-          <p v-for="(count, kind) in report.approximate_counts" :key="kind" class="warning">近似显示 · {{ reasons[kind] ?? kind }} × {{ count }}</p>
-          <p v-for="(count, kind) in report.failed_counts" :key="kind" class="warning">未显示 · {{ kind }} × {{ count }}</p>
-          <p v-for="issue in report.issues" :key="issue.code" :class="{ warning: issues.includes(issue) }">{{ issue.message }}</p>
-          <p>点选直线可按已知长度标定。选区与单位仅保存在当前浏览器，图元按包围盒相交筛选。</p>
-          <p v-if="unit === 'custom'">1 图形单位 = {{ scale }} mm</p>
-        </template>
+        <CadDiagnosticReport v-else-if="panel === 'report'" :drawing="data" :filename="filename" :unit="unit"
+          :scale="scale" :system-only="systemFontsOnly" :location-hint="locationHint" @locate="locateDiagnostic">
+          <template #fonts>
+            <ProjectFontButton :project-id="projectId" :writable="writable" />
+            <CadFontReport :fonts="data.font_dependencies" :count="fontWarnings" :system-only="systemFontsOnly"
+              @reload="refresh" @system="switchFonts" @uploaded="applyFonts" />
+            <div v-if="uploadResults.length" role="status" class="upload-results">
+              <div v-for="(message, index) in uploadResults" :key="index">{{ message }}</div>
+              <button class="text-action" @click="uploadResults = []">收起上传结果</button>
+            </div>
+          </template>
+          <template #definitions>
+            <label v-if="definitions"><input v-model="showDefinitions" type="checkbox" /> 显示定义点（{{ definitions }}）</label>
+          </template>
+        </CadDiagnosticReport>
         <template v-else>
           <input v-model="search" class="field-control" aria-label="搜索图元" placeholder="句柄、图层、类型、线型或文字" />
           <button v-for="entity in matches" :key="entity.id" class="match" @click="locate(entity)">
@@ -299,6 +444,7 @@ function toggle(name: 'report' | 'find' | 'layers') {
   flex: 1; min-height: 0; position: relative; display: grid; place-items: center; color: var(--ink);
   background: radial-gradient(#d6d1c6 0.8px, transparent 1px) 0 0 / 19px 19px, var(--cad-paper);
 }
+.font-sync { position: absolute; left: 8px; bottom: 8px; z-index: 1; background: var(--surface); padding: 6px 10px; font-size: 12px; pointer-events: none; }
 .canvas > svg { position: absolute; width: 100%; height: 100%; inset: 0; cursor: grab; touch-action: none; user-select: none; }
 .canvas > svg:active { cursor: grabbing; }
 .canvas > svg.picking { cursor: crosshair; }
@@ -309,6 +455,11 @@ function toggle(name: 'report' | 'find' | 'layers') {
 .cad-weights :deep(path[data-entity]:not(.point, .solid, .wipeout)) { stroke-width: var(--focus-weight, var(--mm)); }
 .cad-original .selection { stroke: #61decf; fill: #61decf24; }
 .cad-original .picked { --highlight: #ffc45c; }
+.diagnostic-range { pointer-events: none; stroke: #db601b; stroke-width: 3; stroke-dasharray: 7 4; fill: #ef802526; }
+.restore {
+  position: absolute; top: 8px; right: 8px; max-width: 94%; overflow-wrap: anywhere; background: var(--ink);
+  color: var(--surface); border-radius: 5px; padding: 7px 10px;
+}
 .pen { display: block; font-size: 11px; color: var(--muted); }
 svg:not(.picking) :deep([data-entity]:hover) { color: #bb4216; cursor: pointer; }
 .picked { pointer-events: none; --highlight: #bb4216; --weight: 3.5; --focus-weight: 3.5; }
@@ -332,6 +483,11 @@ aside {
   background: var(--surface); color: var(--ink); border-radius: 5px; overflow: auto; padding: 10px 14px; overflow-wrap: anywhere;
 }
 aside header { font-weight: 600; justify-content: space-between; }
+aside.report { width: min(364px, calc(100% - 16px)); padding-top: 0; box-shadow: 0 2px 12px #29292318; }
+aside.report header {
+  position: sticky; top: 0; z-index: 1; padding-block: 6px; background: var(--surface);
+  border-bottom: 1px solid var(--line); font-size: 14px;
+}
 aside p { line-height: 1.65; margin: 7px 0; }
 .cad aside .match { width: 100%; justify-content: flex-start; text-align: left; }
 .cad aside input.field-control { width: 100%; margin: 6px 0; --field-inset: 10px; height: 32px; }

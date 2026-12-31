@@ -1,5 +1,6 @@
 from ezdxf.entities import DXFGraphic, Insert
 
+from ..inspector import ObjectDiagnostics
 from .base import ParseContext
 
 
@@ -11,9 +12,20 @@ class BlockParser:
     def parse(self, obj: Insert, ctx: ParseContext) -> None:
         """由引擎执行插入、旋转、镜像和缩放，并记录变换失败的子对象。"""
 
+        skipped_count = 0
+
         def skipped(entity: DXFGraphic, reason: str) -> None:
             """记录无法展开的图元，避免暴露转换器诊断详情。"""
-            ctx.diagnostics.failed[entity.dxftype()] += 1
+            nonlocal skipped_count
+            skipped_count += 1
+            # 失败的子对象可能仍在块内坐标系中。使用独立路径，只保留来源，禁止套用父块坐标。
+            layer = entity.dxf.get("layer", "0")
+            layers = ctx.style.layers
+            if layer != "0":
+                layers = (layer, *(name for name in layers if name != layer))
+            ObjectDiagnostics(
+                ctx.diagnostics.summary, f"{ctx.key}/s{skipped_count}", ctx.handle, entity.dxftype(), layers
+            ).fail("BLOCK_TRANSFORM_FAILED")
 
         # 阵列的每个实例已经带有偏移后的属性，父对象不能再输出一遍。
         if obj.mcount > 1:
@@ -36,6 +48,6 @@ class BlockParser:
         if not count and not (
             block is not None and obj.attribs and len(block) and all(e.dxftype() == "ATTDEF" for e in block)
         ):
-            ctx.diagnostics.failed[ctx.kind] += 1
+            ctx.diagnostics.fail("EMPTY_BLOCK" if block is not None else "MISSING_BLOCK")
         for index, attribute in enumerate(obj.attribs):
             ctx.child(attribute, f"a{index}")

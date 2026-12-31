@@ -131,7 +131,7 @@ async function send() {
       <p>{{ question.prompt }}</p>
       <div v-if="editable && !completed">
         <button :disabled="sending" @click="citeQuestion(question)">引用到留言</button>
-        <button :disabled="sending" @click="emit('upload', question)">添加补件</button>
+        <button :disabled="sending" @click="emit('upload', question)">添加补充资料</button>
       </div>
     </article>
   </details>

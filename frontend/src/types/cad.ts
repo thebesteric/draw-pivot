@@ -58,6 +58,7 @@ export interface EntityStyle extends Pen {
     baseline: 'alphabetic' | 'central' | 'text-before-edge' | 'text-after-edge'
     width: number
     italic: boolean
+    vertical?: boolean
     bold: boolean
   }
 }
@@ -78,18 +79,40 @@ export interface CadEntity {
 
 /** 逐项列出源图实际引用的主字体与大字体，替代数量按相关文字段统计。 */
 export interface FontDependency {
-  scope_type: 'USER' | 'SYSTEM' | null
+  scope_type: 'USER' | 'SYSTEM' | 'PROJECT' | null
   name: string
   status: 'available' | 'missing' | 'disabled' | 'invalid' | 'partial' | 'limit'
   references: number
+  missing_samples?: string[]
   substitutes: string[]
   browser_count: number
+}
+
+/** 面板和报告导出共用同一套字体匹配状态。 */
+export const fontStatusLabels = {
+  available: '已匹配', missing: '未入库', disabled: '已停用', invalid: '文件异常',
+  partial: '部分缺字', limit: '超出预算',
+}
+
+/** 同一快照内按完整实例路径定位，范围定位不代表已恢复源图元。 */
+export interface DiagnosticObject {
+  category: 'failed' | 'approximate'
+  reason: string
+  path: string
+  handle: string
+  kind: string
+  layers: string[]
+  location: 'entity' | 'bounds' | 'source'
+  bounds: Bounds | null
 }
 
 /** 预检结果和模型空间几何，共享同一源文件版本。 */
 export interface Drawing {
   report: {
     source_id: string
+    source_sha256: string | null
+    objects: DiagnosticObject[]
+    omitted_counts: Record<string, number>
     dwg_version: string | null
     source_unit: string | null
     bounds_source: Bounds | null
@@ -110,6 +133,7 @@ export interface Drawing {
   patterns: Record<string, string>
   line_marks: Record<string, LineMark[]>
   glyphs: { path: string; filled: boolean }[]
+  font_revision?: string
   font_dependencies: FontDependency[]
   runs: Record<string, GlyphRun>
   font_usage: Record<string, [number, number, number]>

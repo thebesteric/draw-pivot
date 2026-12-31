@@ -1,11 +1,13 @@
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Literal
 
 from ezdxf.document import Drawing
 
-from backend.domain.cad import Bounds, Geometry, InspectionReport, Issue
+from backend.domain.cad import Bounds, DiagnosticObject, Geometry, InspectionReport, Issue
 
 UNITS = {1: "in", 2: "ft", 4: "mm", 5: "cm", 6: "m", 7: "km", 10: "yd"}
+DETAIL_LIMIT = 100
 
 
 @dataclass
@@ -16,6 +18,58 @@ class Diagnostics:
     ignored: Counter[str] = field(default_factory=Counter)
     approximate: Counter[str] = field(default_factory=Counter)
     remaining_marks: int = 24000
+    objects: list[DiagnosticObject] = field(default_factory=list)
+    recorded: Counter[str] = field(default_factory=Counter)
+
+    def snapshot(self, entities: list[Geometry]) -> list[DiagnosticObject]:
+        """仅当路径最终生成了几何时启用精确定位，容器异常不能指向它的任意子图元。"""
+        if not self.objects:
+            return []
+        paths = {item.path for item in self.objects if item.category == "approximate"}
+        available = {entity.id for entity in entities if entity.id in paths}
+        return [
+            item.model_copy(update={"location": "entity"}) if item.category == "approximate" and item.path in available else item
+            for item in self.objects
+        ]
+
+
+@dataclass(slots=True)
+class ObjectDiagnostics:
+    """按实例传递来源，递归解析子对象时保持父对象的诊断上下文不变。"""
+
+    summary: Diagnostics
+    path: str
+    handle: str
+    kind: str
+    layers: tuple[str, ...]
+
+    def fail(self, reason: str, bounds: Bounds | None = None) -> None:
+        """保留按图元类型统计的失败总数，另记具体原因。"""
+        self.summary.failed[self.kind] += 1
+        self._record("failed", reason, bounds)
+
+    def approximate(self, reason: str) -> None:
+        """记录近似显示原因，实际可定位性在图元完成后确认。"""
+        self.summary.approximate[reason] += 1
+        self._record("approximate", reason, None)
+
+    def _record(self, category: Literal["failed", "approximate"], reason: str, bounds: Bounds | None) -> None:
+        """失败与近似分别限量，避免大量普通降级挤掉失败对象。"""
+        if self.summary.recorded[category] >= DETAIL_LIMIT:
+            return
+        self.summary.recorded[category] += 1
+        self.summary.objects.append(
+            DiagnosticObject(
+                category=category,
+                reason=reason,
+                path=self.path,
+                handle=self.handle,
+                layers=self.layers,
+                kind=self.kind,
+                location="bounds" if bounds else "source",
+                bounds=bounds,
+            )
+        )
 
 
 def inspect(
@@ -91,5 +145,11 @@ def inspect(
         failed_counts=diagnostics.failed,
         ignored_counts=diagnostics.ignored,
         approximate_counts=diagnostics.approximate,
+        objects=diagnostics.snapshot(entities),
+        omitted_counts={
+            category: counts.total() - diagnostics.recorded[category]
+            for category, counts in (("failed", diagnostics.failed), ("approximate", diagnostics.approximate))
+            if counts.total() > diagnostics.recorded[category]
+        },
         issues=issues,
     )

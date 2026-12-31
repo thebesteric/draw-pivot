@@ -236,7 +236,7 @@ class CadFontScope(BaseEntity):
     font_id: Mapped[UUID] = mapped_column(ForeignKey("s_cad_fonts.id"), index=True, comment="物理字体编号")
     scope_type: Mapped[str] = mapped_column(String(16), comment="所属范围，系统、个人或项目")
     user_id: Mapped[UUID | None] = mapped_column(ForeignKey("s_users.id"), comment="个人字体所属用户编号")
-    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("b_projects.id"), comment="预留项目字体所属项目编号")
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("b_projects.id"), comment="项目字体所属项目编号")
     font_name: Mapped[str] = mapped_column(String(255), comment="当前范围内匹配的字体文件名，统一小写")
     is_enabled: Mapped[bool] = mapped_column(default=True, comment="在本范围内是否启用")
     license_confirmed: Mapped[bool] = mapped_column(default=False, comment="当前使用方是否已确认使用授权")
@@ -253,6 +253,46 @@ class ProjectFile(StoredFile, ProjectRecord):
 
     original_name: Mapped[str] = mapped_column(Text, comment="上传时的原始文件名")
     category: Mapped[str] = mapped_column(String(32), comment="资料类别，如主图、文档、效果图或补件")
+
+
+class DrawingScope(ProjectRecord):
+    """定义主图中的楼层、区域、方案组合及同组房间共享的坐标基准。"""
+
+    __tablename__ = "b_drawing_scopes"
+    __table_args__ = (
+        UniqueConstraint("project_id", "file_id", "id"),
+        UniqueConstraint("project_id", "file_id", "floor", "zone", "scheme"),
+        _project_fk("file_id", "b_project_files"),
+        {"comment": "主图楼层、区域和设计方案分组"},
+    )
+
+    file_id: Mapped[UUID] = mapped_column(comment="所属主图原件编号")
+    floor: Mapped[str] = mapped_column(String(64), comment="楼层名称")
+    zone: Mapped[str] = mapped_column(String(64), comment="区域名称")
+    scheme: Mapped[str] = mapped_column(String(64), comment="设计方案名称")
+    version: Mapped[int] = mapped_column(comment="分组编辑版本")
+    basis: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), comment="首个房间确认的单位、标定依据及正逆坐标变换")
+
+
+class ProjectRoom(ProjectRecord):
+    """保存主图内独立编号和版本的房间确认快照。"""
+
+    __tablename__ = "b_project_rooms"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["project_id", "file_id", "scope_id"],
+            ["b_drawing_scopes.project_id", "b_drawing_scopes.file_id", "b_drawing_scopes.id"],
+            name="fk_room_drawing_scope",
+        ),
+        _project_fk("file_id", "b_project_files"),
+        Index("ix_project_rooms_scope", "project_id", "file_id", "scope_id"),
+        {"comment": "按项目和主图版本隔离的已确认房间"},
+    )
+
+    file_id: Mapped[UUID] = mapped_column(comment="所属主图原件编号")
+    scope_id: Mapped[UUID] = mapped_column(comment="所属楼层区域方案分组编号")
+    version: Mapped[int] = mapped_column(comment="已确认房间的乐观锁版本")
+    snapshot: Mapped[dict] = mapped_column(JSONB, comment="选区、单位依据、坐标变换、校正结果及原图证据")
 
 
 class Revision(ProjectRecord):

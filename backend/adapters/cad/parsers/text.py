@@ -22,12 +22,15 @@ class TextParser:
         angle = obj.get_rotation() if multiline else obj.dxf.rotation
         attribute = ctx.kind in {"ATTRIB", "ATTDEF"}
         if attribute and obj.is_invisible:
-            ctx.diagnostics.ignored["INVISIBLE_ATTRIBUTE"] += 1
+            ctx.diagnostics.summary.ignored["INVISIBLE_ATTRIBUTE"] += 1
             return None
         if not text.strip():
-            ctx.diagnostics.ignored["EMPTY_ATTRIBUTE" if attribute else "EMPTY_TEXT"] += 1
+            ctx.diagnostics.summary.ignored["EMPTY_ATTRIBUTE" if attribute else "EMPTY_TEXT"] += 1
             return None
         if not math.isfinite(height) or not math.isfinite(angle) or height <= 0:
-            ctx.diagnostics.failed[ctx.kind] += 1
+            ctx.diagnostics.fail("INVALID_TEXT")
             return None
+        if ctx.style.font and ctx.style.font.vertical:
+            # 竖排按字格估算，源字体的竖写标点、子形和列距仍需对照。
+            ctx.diagnostics.approximate("VERTICAL_TEXT")
         return ctx.geometry([(point.x, point.y)], text=text, height=height, angle=angle)

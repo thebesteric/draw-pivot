@@ -36,14 +36,21 @@ class Settings(CadToolSettings):
         default=ROOT / "data" / "projects", description="项目原件目录，相对路径从项目根目录解析"
     )
     max_upload_mb: int = Field(default=100, gt=0, description="单个项目文件大小上限，单位为 MiB")
+    cad_project_font_mb: int = Field(default=256, ge=1, description="每个项目共享字体库容量上限，单位为 MiB")
     cad_personal_font_mb: int = Field(default=256, ge=1, description="每位用户个人字体库容量上限，单位为 MiB")
     cad_font_dir: Path = Field(default=Path("data/fonts/system"), description="系统预置字体目录，支持项目相对路径或绝对路径")
-    cad_font_upload_dir: Path = Field(default=Path("data/fonts/uploads"), description="管理员及个人上传的字体目录，支持项目相对路径或绝对路径")
+    cad_font_upload_dir: Path = Field(default=Path("data/fonts/uploads"), description="管理员、项目及个人上传的字体目录，支持项目相对路径或绝对路径")
     cad_timeout_seconds: int = Field(default=45, ge=1, le=150, description="单次图纸转换和提取的总时限，单位为秒")
     cad_memory_mb: int = Field(default=768, ge=128, description="单个解析子进程的内存上限，单位为 MiB")
     cad_max_entities: int = Field(default=80000, gt=0, description="单张预览允许的最大可见图元数，按图块展开后计算")
     cad_max_points: int = Field(default=800000, gt=0, description="单张预览的路径端点、控制点和文字锚点总数上限")
     cad_preview_mb: int = Field(default=40, gt=0, description="单张图纸预览结果的大小上限，单位为 MiB")
+    cad_cache_enabled: bool = Field(default=True, description="是否复用 DWG 预览缓存及浏览器的图纸副本")
+    cad_cache_dir: Path = Field(default=Path("data/cache/cad"), description="DWG 预览缓存专用目录，相对路径从项目根目录解析")
+    cad_cache_memory_mb: int = Field(default=256, ge=0, description="每个后端进程的预览内存估算预算，单位 MiB，零表示关闭")
+    cad_room_index_memory_mb: int = Field(default=64, ge=0, description="每个进程的房间空间索引缓存估算预算，单位 MiB，零表示不保留索引")
+    cad_cache_disk_mb: int = Field(default=5120, ge=0, description="预览磁盘容量上限，单位 MiB，零表示关闭")
+    cad_cache_ttl_hours: int = Field(default=168, gt=0, description="预览缓存从生成开始的有效期，单位为小时")
 
     # ========= 数据库配置 =========
     db_host: str = Field(default="127.0.0.1", description="PostgreSQL 服务器地址")

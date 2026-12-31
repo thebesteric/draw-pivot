@@ -28,11 +28,16 @@ class HatchParser:
         if not loops:
             raise ValueError("Hatch has no usable boundary.")
         geometry = path_geometry(to_multi_path(loops), ctx)
+        # 退化到水平或竖直直线的边界无法形成填充面，保留路径和实例编号供定位。
+        if any(lo == hi for lo, hi in zip(geometry.bounds.min, geometry.bounds.max, strict=True)):
+            geometry.pattern_lines = []
+            ctx.diagnostics.approximate("DEGENERATE_HATCH")
+            return geometry
         if obj.dxf.solid_fill:
             if obj.gradient and obj.gradient.kind:
                 geometry.gradient = self._gradient(obj, geometry.bounds)
                 if not geometry.gradient:
-                    ctx.diagnostics.approximate["GRADIENT_AS_SOLID"] += 1
+                    ctx.diagnostics.approximate("GRADIENT_AS_SOLID")
             return geometry
 
         # 有效图案使用原始已旋转、缩放的基线。过密图案只展示轮廓，不能误涂为实心。
@@ -42,7 +47,7 @@ class HatchParser:
         except (HatchingError, ArithmeticError, ValueError, IndexError):
             geometry.pattern_lines = []
         if not geometry.pattern_lines:
-            ctx.diagnostics.approximate["PATTERN_OUTLINE"] += 1
+            ctx.diagnostics.approximate("PATTERN_OUTLINE")
         return geometry
 
     @staticmethod

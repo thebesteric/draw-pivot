@@ -6,7 +6,7 @@ from ezdxf.entities import DXFGraphic
 
 from backend.domain.cad import Bounds, EntityStyle, Geometry
 
-from ..inspector import Diagnostics
+from ..inspector import ObjectDiagnostics
 
 
 @dataclass(slots=True)
@@ -19,7 +19,7 @@ class ParseContext:
     kind: str
     depth: int
     visit: Callable[[DXFGraphic, str, str, EntityStyle, int], None]
-    diagnostics: Diagnostics
+    diagnostics: ObjectDiagnostics
     remaining_points: int
     style: EntityStyle
 
