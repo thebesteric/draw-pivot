@@ -1,11 +1,56 @@
 """系统资源、角色与用户授权的输入输出模型。"""
 
+import re
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import UUID7, BaseModel, ConfigDict, Field, RootModel, SecretStr, StrictBool, StringConstraints
+from pydantic import (
+    UUID7,
+    AfterValidator,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    RootModel,
+    SecretStr,
+    StrictBool,
+    StringConstraints,
+)
 
 Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128, pattern=r"^[^\x00]+$")]
+_CN_PHONE = re.compile(r"^1[3-9]\d{9}$")
+
+
+def _clean_optional(value: object) -> object:
+    """去除首尾空白并将空字符串转换为空值。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
+def _check_display_name(value: str | None) -> str | None:
+    """校验可选用户姓名长度并禁止 NUL 字符。"""
+    if value is None:
+        return None
+    if len(value) > 64 or "\x00" in value:
+        raise ValueError("Display name must be at most 64 characters without NUL.")
+    return value
+
+
+def _check_cn_phone(value: str | None) -> str | None:
+    """校验可选的中国大陆 11 位手机号格式。"""
+    if value is None:
+        return None
+    if not _CN_PHONE.fullmatch(value):
+        raise ValueError("Phone number must be a valid 11-digit Chinese mainland mobile number.")
+    return value
+
+
+OptionalDisplayName = Annotated[str | None, BeforeValidator(_clean_optional), AfterValidator(_check_display_name)]
+OptionalPhone = Annotated[str | None, BeforeValidator(_clean_optional), AfterValidator(_check_cn_phone)]
 
 
 class Directory[T](RootModel[list[T]]):
@@ -50,9 +95,10 @@ class RoleCreate(BaseModel):
 
 
 class RoleInfo(RoleCreate):
-    """返回业务角色和该角色直接关联的资源。"""
+    """返回业务角色、直接关联的资源以及已分配的成员数量。"""
 
     id: UUID7 = Field(description="角色编号")
+    user_count: int = Field(default=0, ge=0, description="当前关联该角色的账号数量")
 
 
 class RoleGrants(BaseModel):
@@ -70,14 +116,49 @@ class UserGrants(BaseModel):
     resource_ids: set[UUID7] = Field(description="直接授权的资源编号集合，空集合表示移除全部直接授权")
 
 
+class UserSummary(BaseModel):
+    """管理后台用户列表行数据，汇总账号资料、角色名称与待审资料状态。"""
+
+    id: UUID7 = Field(description="用户唯一编号")
+    username: str = Field(description="登录用户名")
+    display_name: str | None = Field(default=None, description="用户真实姓名，未填写时为空")
+    phone: str | None = Field(default=None, description="中国大陆 11 位联系手机号，未填写时为空")
+    avatar_key: str | None = Field(default=None, description="用户头像存储标识，为空时显示默认首字徽章")
+    is_admin: bool = Field(description="是否具备管理后台访问权限")
+    is_active: bool = Field(default=True, description="账号是否处于启用状态")
+    role_ids: list[UUID7] = Field(default_factory=list, description="用户关联的业务角色编号列表")
+    role_names: list[str] = Field(default_factory=list, description="用户关联的业务角色名称列表")
+    has_pending_request: bool = Field(default=False, description="是否存在待管理员审核的资料修改申请")
+
+
 class UserCreate(BaseModel):
-    """创建普通账号，不接受客户端传入角色、权限或账号状态。"""
+    """创建普通账号，可附带可选的真实姓名和手机号，禁止传入角色、权限或账号状态。"""
 
     model_config = ConfigDict(extra="forbid")
     username: Annotated[str, StringConstraints(strip_whitespace=True, pattern=r"^[^\x00]+$")] = Field(
         min_length=1, max_length=64, description="登录用户名，自动去除首尾空白"
     )
     password: SecretStr = Field(min_length=8, max_length=256, description="初始密码，长度为 8 至 256 个字符")
+    display_name: OptionalDisplayName = Field(default=None, description="用户真实姓名，选填，最多 64 个字符")
+    phone: OptionalPhone = Field(default=None, description="中国大陆 11 位联系手机号，选填")
+
+
+class UserProfileUpdate(BaseModel):
+    """管理员直接维护其他用户的真实姓名与手机号。"""
+
+    model_config = ConfigDict(extra="forbid")
+    display_name: OptionalDisplayName = Field(default=None, description="用户真实姓名，留空表示清空")
+    phone: OptionalPhone = Field(default=None, description="中国大陆 11 位联系手机号，留空表示清空")
+
+
+class ProfileReviewDecision(BaseModel):
+    """管理员对普通用户的姓名与手机号修改申请作出通过或驳回决定。"""
+
+    model_config = ConfigDict(extra="forbid")
+    approved: StrictBool = Field(description="是否通过该资料修改申请，传 false 表示驳回")
+    review_note: Annotated[str | None, BeforeValidator(_clean_optional)] = Field(
+        default=None, max_length=256, pattern=r"^[^\x00]*$", description="可选的审核备注或驳回原因"
+    )
 
 
 class AdminUpdate(BaseModel):

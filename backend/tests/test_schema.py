@@ -42,6 +42,7 @@ def test_schema_registry():
     """核对已注册的 ORM 表及关键关系约束。"""
     assert set(Base.metadata.tables) == {
         "s_users",
+        "s_profile_change_requests",
         "s_roles",
         "s_resources",
         "r_user_roles",

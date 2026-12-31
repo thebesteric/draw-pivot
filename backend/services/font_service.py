@@ -15,8 +15,24 @@ from backend.core.config import Settings
 from backend.repositories.font_repository import FontRepository
 from backend.repositories.user_repository import UserRepository
 from backend.schemas.auth import Profile
-from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts, ProjectFonts
-from backend.services.errors import Conflict, Forbidden, InvalidMaterial, NotFound, StorageUnavailable, UploadTooLarge
+from backend.schemas.fonts import (
+    FontBatchFailure,
+    FontBatchRequest,
+    FontBatchResult,
+    FontInfo,
+    FontUpdate,
+    PersonalFonts,
+    ProjectFonts,
+)
+from backend.services.errors import (
+    Conflict,
+    Forbidden,
+    InvalidMaterial,
+    NotFound,
+    ServiceError,
+    StorageUnavailable,
+    UploadTooLarge,
+)
 from backend.services.project_service import ProjectService
 from backend.services.workspace_service import WorkspaceService
 from backend.storage.fonts import FontStore, font_name
@@ -211,3 +227,92 @@ class FontService:
         if discard:
             self._discard(path)
         logger.info("移除字体归属 actor_id=%s scope_id=%s", self.actor.id, font_id)
+
+    async def batch(self, data: FontBatchRequest) -> FontBatchResult:
+        """按顺序批量处理多选字体的授权确认、启用、停用或移除，单项失败不影响其余项。"""
+        if data.action == "delete" and self.system:
+            raise Forbidden("FONT_ACCESS", "System fonts cannot be deleted.")
+        if data.action == "confirm_license" and not data.license_confirmed:
+            raise InvalidMaterial("FONT_LICENSE", "Font usage confirmation is required.")
+
+        error_messages = {
+            "FONT_NOT_FOUND": "未找到该字体",
+            "FONT_BLOCKED": "该字体已被管理员全局停用",
+            "FONT_LICENSE": "请先确认有权使用该字体",
+            "FONT_INVALID": "字体文件损坏或字形数据无效",
+            "FONT_STORAGE": "字体文件不可用或内容已改变",
+            "FONT_ACCESS": "当前账号无权执行字体操作",
+            "PROJECT_COMPLETED": "项目已完成，请先重新打开项目再编辑",
+            "PROJECT_READ_ONLY": "你只有该项目的查看权限",
+        }
+        unique_ids = list(dict.fromkeys(data.font_ids))
+        succeeded: list[FontInfo] = []
+        deleted_ids: list[UUID] = []
+        failed: list[FontBatchFailure] = []
+
+        for font_id in unique_ids:
+            file_name: str | None = None
+            try:
+                if data.action == "delete":
+                    await self._authorize()
+                    await self.repo.lock_catalog()
+                    scope, font = await self._locked(font_id)
+                    file_name = scope.font_name
+                    path = self.store.path(font)
+                    discard = await self.repo.detach(scope, font)
+                    await self.db.commit()
+                    if discard:
+                        self._discard(path)
+                    deleted_ids.append(font_id)
+                    continue
+
+                await self._authorize()
+                scope, font = await self._locked(font_id)
+                file_name = scope.font_name
+                if data.action == "confirm_license":
+                    # 确认授权前必须试绘校验物理文件完整性，勾选“同时启用”时同步开启。
+                    if data.also_enable and not self.system and not font.is_enabled:
+                        raise Forbidden("FONT_BLOCKED", "Font has been disabled globally.")
+                    await to_thread.run_sync(self.reader.check_font, self.store.path(font), font.sha256)
+                    scope.license_confirmed = True
+                    if data.also_enable:
+                        scope.is_enabled = True
+                        if self.system:
+                            font.is_enabled = True
+                elif data.action == "enable":
+                    if not self.system and not font.is_enabled:
+                        raise Forbidden("FONT_BLOCKED", "Font has been disabled globally.")
+                    if not (scope.license_confirmed or data.license_confirmed):
+                        raise InvalidMaterial("FONT_LICENSE", "Font usage confirmation is required.")
+                    await to_thread.run_sync(self.reader.check_font, self.store.path(font), font.sha256)
+                    scope.license_confirmed = True
+                    scope.is_enabled = True
+                    if self.system:
+                        font.is_enabled = True
+                else:
+                    scope.is_enabled = False
+                    if self.system:
+                        font.is_enabled = False
+                info = self._info(scope, font)
+                await self.db.commit()
+                succeeded.append(info)
+            except ServiceError as exc:
+                await self.db.rollback()
+                failed.append(
+                    FontBatchFailure(
+                        id=font_id,
+                        file_name=file_name,
+                        code=exc.code,
+                        message=error_messages.get(exc.code, "该字体处理失败"),
+                    )
+                )
+
+        logger.info(
+            "批量处理字体完成 actor_id=%s action=%s succeeded=%s deleted=%s failed=%s",
+            self.actor.id,
+            data.action,
+            len(succeeded),
+            len(deleted_ids),
+            len(failed),
+        )
+        return FontBatchResult(succeeded=succeeded, deleted_ids=deleted_ids, failed=failed)

@@ -109,7 +109,7 @@ class RoomIndex:
         """按源图顺序返回独立证据，保证空间树内部顺序不影响重名、重复符号和边界选择。"""
         evidence = Evidence()
         if scope.calibration:
-            evidence.reference_length = self._lengths.get(scope.calibration.entity_id)
+            evidence.reference_length = self.reference_length(scope.calibration.entity_id)
         region = box(*scope.selection.min, *scope.selection.max)
         for index in sorted(self._tree.query(region)):
             record = self._records[index]
@@ -124,3 +124,7 @@ class RoomIndex:
             if len(evidence.symbols) > LIMIT or len(evidence.labels) > LIMIT:
                 raise RoomError("ROOM_TOO_DENSE")
         return evidence
+
+    def reference_length(self, entity_id: str) -> float | None:
+        """按完整实例路径取标定直线长度，点选前无需构造临时选区。"""
+        return self._lengths.get(entity_id)

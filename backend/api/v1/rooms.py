@@ -8,7 +8,7 @@ from pydantic import UUID7
 from backend.adapters.cad.reader import DwgReader
 from backend.api.v1.workspace import Workspace, preview_cache
 from backend.core.config import Settings, get_settings
-from backend.domain.room import RoomResult, RoomScope
+from backend.domain.room import RoomPoint, RoomResult, RoomScope
 from backend.schemas.room import GroupEdit, GroupInput, GroupView, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
 from backend.services.cad_service import CadService
 from backend.services.preview_cache import PreviewCache
@@ -45,6 +45,14 @@ async def recognize_room(project_id: UUID7, file_id: UUID7, scope: RoomScope, ro
     """每次按选区识别一个候选，不改变任何已保存房间。"""
     result = await rooms.recognize(project_id, file_id, scope)
     logger.info("房间识别完成 project_id=%s file_id=%s walls=%s openings=%s", project_id, file_id, len(result.walls), len(result.shape.openings))
+    return R[RoomResult].success(data=result)
+
+
+@router.post("/rooms/recognize-point")
+async def recognize_point(project_id: UUID7, file_id: UUID7, request: RoomPoint, rooms: Rooms) -> R[RoomResult]:
+    """按源图室内点逐级检索，返回候选或待核对原因，不创建房间。"""
+    result = await rooms.recognize(project_id, file_id, request)
+    logger.info("房间点选完成 project_id=%s file_id=%s vertices=%s notices=%s", project_id, file_id, len(result.shape.boundary), result.notices)
     return R[RoomResult].success(data=result)
 
 

@@ -1,14 +1,23 @@
 import { api } from './index'
-import type { Grants, Resource, Role, User } from '../types/rbac'
+import type { Grants, ProfileChangeRequest, Resource, Role, User, UserSummary } from '../types/rbac'
 
-/** 进入管理员专用页面后读取用户、角色和资源目录。 */
+/** 进入管理员专用页面后并行读取用户、角色和资源目录。 */
 export async function loadDirectory(signal: AbortSignal) {
   const [users, roles, resources] = await Promise.all([
-    api.get<User[]>('/users', { signal }),
+    api.get<UserSummary[]>('/users', { signal }),
     api.get<Role[]>('/roles', { signal }),
     api.get<Resource[]>('/resources', { signal }),
   ])
-  return { users: users.data ?? [], roles: roles.data ?? [], resources: resources.data ?? [] }
+  return {
+    users: users.data ?? [],
+    roles: roles.data ?? [],
+    resources: resources.data ?? [],
+  }
+}
+
+/** 按用户维度读取姓名与手机号的历史变更及待审申请。 */
+export async function userProfileHistory(userId: string, signal?: AbortSignal): Promise<ProfileChangeRequest[]> {
+  return (await api.get<ProfileChangeRequest[]>(`/users/${userId}/profile-history`, { signal })).data ?? []
 }
 
 /** 仅 root 可变更其他用户的管理身份。 */
@@ -26,9 +35,38 @@ export async function createResource(resource: Omit<Resource, 'id'>) {
   await api.post('/resources', resource)
 }
 
-/** 创建普通账号，授权通过单独的受保护操作完成。 */
-export async function createUser(username: string, password: string) {
-  await api.post('/users', { username, password })
+/** 创建普通账号，可同时填写可选的用户姓名与手机号。 */
+export async function createUser(payload: {
+  username: string
+  password: string
+  display_name?: string | null
+  phone?: string | null
+}): Promise<User> {
+  return (await api.post<User>('/users', payload)).data
+}
+
+/** 管理员直接修改目标用户的姓名和手机号。 */
+export async function updateUserProfile(
+  id: string,
+  displayName: string | null,
+  phone: string | null,
+): Promise<User> {
+  return (await api.put<User>(`/users/${id}/profile`, {
+    display_name: displayName,
+    phone,
+  })).data
+}
+
+/** 管理员审核通过或驳回用户的姓名与手机号修改申请。 */
+export async function reviewProfileRequest(
+  id: string,
+  approved: boolean,
+  reviewNote?: string | null,
+): Promise<ProfileChangeRequest> {
+  return (await api.put<ProfileChangeRequest>(`/profile-requests/${id}/review`, {
+    approved,
+    review_note: reviewNote || null,
+  })).data
 }
 
 /** 读取角色与直接授权，避免把继承资源复制为永久的直授。 */

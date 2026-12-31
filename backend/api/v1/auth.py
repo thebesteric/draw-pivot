@@ -2,14 +2,23 @@ from typing import Annotated
 
 from agile.utils import LogHelper
 from agile.web import R
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Response, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.api.responses import DATETIME_FORMAT
 from backend.core.config import Settings, get_settings
-from backend.schemas.auth import Credentials, CurrentProfile, LoginResponse, PasswordChange, Profile, TokenResponse
+from backend.schemas.auth import (
+    Credentials,
+    CurrentProfile,
+    LoginResponse,
+    PasswordChange,
+    Profile,
+    SelfProfileResult,
+    SelfProfileUpdate,
+    TokenResponse,
+)
 from backend.services.auth_service import AuthService
-from backend.services.errors import Unauthorized
+from backend.services.errors import Unauthorized, UploadTooLarge
 from backend.storage.database import Database
 
 logger = LogHelper.get_logger(title="[AUTH]")
@@ -66,8 +75,45 @@ async def refresh(response: Response, auth: Auth, token: BearerToken) -> R[Token
 
 @router.get("/me")
 async def me(user: CurrentUser, auth: Auth) -> R[CurrentProfile]:
-    """返回当前登录用户的公开资料与最新资源。"""
-    return R[CurrentProfile].success(data=await auth.profile(user))
+    """返回当前登录用户的公开资料、最新资源及个人资料修改申请状态。"""
+    return R[CurrentProfile].success(data=await auth.profile(user), datetime_format=DATETIME_FORMAT)
+
+
+@router.put("/me/profile")
+async def update_my_profile(
+    data: SelfProfileUpdate, user: CurrentUser, auth: Auth
+) -> R[SelfProfileResult]:
+    """提交本人姓名与手机号修改，普通用户进入管理员审核队列，管理员直接生效。"""
+    result = await auth.update_my_profile(user, data)
+    logger.info("提交个人资料修改 user_id=%s applied=%s", user.id, result.applied)
+    return R[SelfProfileResult].success(data=result, datetime_format=DATETIME_FORMAT)
+
+
+@router.delete("/me/profile-request")
+async def withdraw_my_profile_request(user: CurrentUser, auth: Auth) -> R[None]:
+    """撤回当前账号尚未审核的姓名与手机号修改申请。"""
+    await auth.withdraw_my_profile_request(user)
+    logger.info("撤回个人资料修改申请 user_id=%s", user.id)
+    return R[None].success()
+
+
+@router.put("/me/avatar")
+async def upload_my_avatar(file: UploadFile, user: CurrentUser, auth: Auth) -> R[Profile]:
+    """上传或更换当前账号头像，校验通过后立即生效。"""
+    max_bytes = auth.settings.avatar_max_mb * 1024 * 1024
+    if file.size is not None and file.size > max_bytes:
+        raise UploadTooLarge("AVATAR_TOO_LARGE", "Avatar exceeds the size limit.")
+    result = await auth.update_my_avatar(user, file.filename or "", file.file)
+    logger.info("更新本人头像 user_id=%s", user.id)
+    return R[Profile].success(data=result)
+
+
+@router.delete("/me/avatar")
+async def delete_my_avatar(user: CurrentUser, auth: Auth) -> R[Profile]:
+    """清除当前账号头像并恢复默认首字徽章。"""
+    result = await auth.delete_my_avatar(user)
+    logger.info("清除本人头像 user_id=%s", user.id)
+    return R[Profile].success(data=result)
 
 
 @router.put("/password")

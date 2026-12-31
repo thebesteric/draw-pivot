@@ -20,7 +20,7 @@ const props = defineProps<{
   ratio: number
   picking: boolean
 }>()
-const emit = defineEmits<{ close: []; saved: [value: RoomDetail]; basis: [value: NonNullable<DrawingGroup["basis"]>]; select: []; restore: [result: RoomResult]; fit: [bounds: Bounds] }>()
+const emit = defineEmits<{ close: []; saved: [value: RoomDetail]; basis: [value: NonNullable<DrawingGroup["basis"]>]; select: []; point: []; restore: [result: RoomResult]; fit: [bounds: Bounds] }>()
 const abort = new AbortController()
 const api = roomApi(props.projectId, props.fileId, abort.signal)
 const state = ref<RoomDetail>()
@@ -58,6 +58,12 @@ const dirty = computed(() => !!result.value && (changed.value || (!!state.value
 const points = computed(() => shape.value.boundary)
 const unitScale = computed(() => result.value?.to_mm?.[0])
 const notices: Record<string, string> = {
+  POINT_ON_WALL: '点击位置在墙线或门窗洞口上，请向房间内部移动后再点选。',
+  POINT_TOO_SMALL: '该区域过窄或过小，可能是墙带或构件。请换个位置点选，或框选核对。',
+  POINT_TOO_LARGE: '该轮廓可能是整层外框。请框选单个房间核对。',
+  POINT_CONFLICT: '区域内有隔墙、内环或多个房名，无法确定单个房间。请框选核对。',
+  POINT_NO_WALLS: '附近没有识别到可用的直墙。请检查墙体图层，或框选后手动描边。',
+  POINT_SEARCH_LIMIT: '已向四周搜索 24 米，未找到可靠的闭合边界。请框选房间后检查墙线或手动描边。',
   OPEN_BOUNDARY: '未识别到包围选区中心的闭合房间。请调整选区，或手动描边。',
   UNKNOWN_UNIT: '单位待确认。请在底部选择源图单位，或点选直线标定后重新识别。',
   NO_NAME: '没有识别到房名，请补充。',
@@ -133,9 +139,43 @@ function load(force = false) {
   })
 }
 
-/** 只发送范围和标定依据，服务端按文件摘要提取证据。 */
+/** 未标定时保留原有框选入口，避免按错误比例搜索相邻空间。 */
+function startPoint() {
+  if (!props.unit || (props.unit === 'custom' && !props.calibration)) {
+    error.value = '点选前请在底部选择源图单位或标定直线，也可先框选房间。'
+    return
+  }
+  emit('point')
+}
+
+/** 仅在找到可靠候选并获准替换草稿时更新选区，点选失败或取消时保持原视野。 */
+function recognizePoint(point: Point) {
+  if (!editable.value || busy.value) return
+  const unit = props.unit
+  const calibration = unit === 'custom' ? props.calibration ?? null : null
+  return request(async () => {
+    const value = await api.recognizePoint({ sha256: props.sha256, point, unit, calibration })
+    if (abort.signal.aborted || !editable.value) return
+    if (props.unit !== unit || (unit === 'custom' && props.calibration !== calibration)) {
+      error.value = '标定已改变，请重新点选。'
+      return
+    }
+    if (!value.shape.boundary.length) {
+      const reason = value.notices.find(code => code.startsWith('POINT_') || code === 'COMPLEX_BOUNDARY')
+      error.value = (notices[reason ?? ''] ?? '未找到可靠的房间，请改用框选。') + (result.value ? '已保留原草稿。' : '')
+      return
+    }
+    if (!discard()) return
+    apply(value)
+    emit('restore', value)
+  })
+}
+
+/** 复查点选结果时沿用原点击点，另行框选后按新范围分析。 */
 function recognize() {
-  if (!props.selection || !editable.value || !discard()) return
+  if (!props.selection || !editable.value) return
+  if (current.value && result.value?.scope.seed) return recognizePoint(result.value.scope.seed)
+  if (!discard()) return
   if (props.unit === 'custom' && !props.calibration) {
     error.value = '旧标定缺少直线依据，请重新标定。'
     return
@@ -190,7 +230,7 @@ function close() {
   emit('close')
   return true
 }
-defineExpose({ close })
+defineExpose({ close, recognizePoint })
 
 /** 拖动或描边只修改当前草稿。 */
 function change(index: number, point: Point) {
@@ -225,7 +265,7 @@ onBeforeUnmount(() => abort.abort())
 </script>
 
 <template>
-  <RoomOverlay v-if="result && current" :result="result" :shape="shape" :ratio="ratio" :view="view"
+  <RoomOverlay v-if="result && current && !picking" :result="result" :shape="shape" :ratio="ratio" :view="view"
     :editable="editable && !busy" :tracing="tracing" :walls="walls" :corner="corner"
     @change="change" @select="corner = $event" />
   <section v-if="!picking" class="room-panel" aria-label="单房间识别与校正" :class="{ compact }">
@@ -260,12 +300,13 @@ onBeforeUnmount(() => abort.abort())
       <div class="actions">
         <button v-if="state" :disabled="busy" @click="load(true)">载入已确认</button>
         <template v-if="editable">
+          <button :disabled="busy" @click="startPoint">点选房间</button>
           <button :disabled="busy" @click="discard() && emit('select')">{{ selection ? '重新框选' : '框选房间' }}</button>
           <button class="primary" :disabled="!selection || busy" @click="recognize">{{ result ? '重新识别' : '开始识别' }}</button>
         </template>
       </div>
       <p v-if="state && editable">保存将更新「{{ state.result.shape.name }}」。要添加其他房间，请返回列表点「新增房间」。</p>
-      <p v-if="!result && editable">框选一个房间，包含四周墙线及门窗，让选区中心落在室内。使用源图默认可见图层。</p>
+      <p v-if="!result && editable">点选室内自动搜索边界，也可框选四周墙线和门窗。使用源图默认可见图层。</p>
       <p v-if="result && !current" class="warning">范围或单位已改变，请重新识别或载入已确认版本。</p>
       <template v-if="result && current">
         <div class="summary">
@@ -318,6 +359,7 @@ onBeforeUnmount(() => abort.abort())
         </fieldset>
         <details>
           <summary>来源依据</summary>
+          <p v-if="result.scope.seed">原始点选坐标 · {{ result.scope.seed.map(n => +n.toFixed(3)).join('，') }}</p>
           <p>房名 · {{ result.name_source ?? '人工填写或待核实' }}</p>
           <p v-for="(refs, i) in result.edge_sources" :key="'w' + i">边 {{ i + 1 }} · {{ refs.join('、') || '人工校正' }}</p>
           <p v-for="(refs, i) in result.opening_sources" :key="'o' + i">洞口 {{ i + 1 }} · {{ refs.join('、') || '人工校正' }}</p>

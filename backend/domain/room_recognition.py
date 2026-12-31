@@ -4,12 +4,12 @@ from dataclasses import dataclass, field
 from math import isfinite
 from typing import Literal
 
-from shapely import LineString, Polygon, box, unary_union
+from shapely import Geometry, LineString, Polygon, box, unary_union
 from shapely import Point as Position
 from shapely.ops import polygonize
 
 from backend.domain.cad import Bounds
-from backend.domain.room import UNITS_MM, Opening, Point, RoomResult, RoomScope, RoomShape, Wall
+from backend.domain.room import UNITS_MM, Opening, Point, RoomBasis, RoomResult, RoomScope, RoomShape, Wall
 from backend.domain.room_walls import WallTolerance, prepare_walls
 
 
@@ -37,7 +37,7 @@ class Evidence:
     curved: bool = False
 
 
-def scale_for(scope: RoomScope, evidence: Evidence) -> float | None:
+def scale_for(scope: RoomBasis, evidence: Evidence) -> float | None:
     """按已知直线长度重新计算毫米换算系数，拒绝无效引用。"""
     if not scope.calibration:
         return UNITS_MM.get(scope.unit)
@@ -49,34 +49,64 @@ def scale_for(scope: RoomScope, evidence: Evidence) -> float | None:
     return ratio
 
 
-def candidate(scope: RoomScope, evidence: Evidence, tolerance: WallTolerance, notices: list[str]) -> RoomShape:
-    """按选区中心定位闭合面，避免闭合墙体外框覆盖内部房间。"""
+def point_rejection(face: Polygon, network: Geometry, scale: float) -> str | None:
+    """点选只返回可独立审阅的房间，尺度阈值仅作候选筛查，不限制人工描边。"""
+    if face.interiors:
+        return "POINT_CONFLICT"
+    # 墙带可能很长，仅检查面积无法识别。要求轮廓至少能容纳直径 500 mm 的圆。
+    if face.area * scale**2 < 1_000_000 or face.buffer(-250 / scale).is_empty:
+        return "POINT_TOO_SMALL"
+    if face.area * scale**2 > 250_000_000:
+        return "POINT_TOO_LARGE"
+    # 悬空隔墙不会参与 polygonize，若内部仍有墙段，外框可能跨越多个未闭合的房间。
+    if network.intersects(face.buffer(-1 / scale)):
+        return "POINT_CONFLICT"
+    return None
+
+
+def candidate(scope: RoomScope, evidence: Evidence, tolerance: WallTolerance, notices: list[str], scale: float | None) -> RoomShape:
+    """按明确点击点或框选中心定位闭合面，搜索框只筛选证据，不参与构面。"""
     region = box(*scope.selection.min, *scope.selection.max)
     lines, repaired = prepare_walls(evidence.walls, [symbol.bounds for symbol in evidence.symbols], tolerance)
     if repaired:
         notices.append("WALL_GAP_CLOSED")
     # 切分交点后构面，精度网格只作用于副本。拒绝带内环的墙带、越界面和过于复杂的轮廓。
-    center = region.centroid
-    faces = []
-    if lines:
-        network = unary_union(lines, grid_size=tolerance.grid)
-        if len(network.geoms if hasattr(network, "geoms") else [network]) > 6000:
-            raise RoomError("ROOM_TOO_DENSE")
-        for face in polygonize(network):
-            if not face.interiors and face.covers(center) and region.buffer(tolerance.distance).covers(face):
-                faces.append(face)
+    center = Position(scope.seed) if scope.seed else region.centroid
+    if not lines:
+        notices.append("OPEN_BOUNDARY")
+        return RoomShape()
+    network = unary_union(lines, grid_size=tolerance.grid)
+    if len(network.geoms if hasattr(network, "geoms") else [network]) > 6000:
+        raise RoomError("ROOM_TOO_DENSE")
+    # 在共享墙或有依据的门窗补线附近点击时，两侧房间均不可自动选取。
+    if scope.seed and network.distance(center) <= tolerance.distance:
+        notices.append("POINT_ON_WALL")
+        return RoomShape()
+    window = region.buffer(tolerance.distance)
+    faces = [face for face in polygonize(network) if (scope.seed or not face.interiors) and face.covers(center) and window.covers(face)]
     if not faces:
         notices.append("OPEN_BOUNDARY")
         return RoomShape()
+    if scope.seed:
+        if not scale:
+            raise RoomError("ROOM_UNIT")
+        reason = "POINT_CONFLICT" if len(faces) != 1 else point_rejection(faces[0], network, scale)
+        if reason:
+            notices.append(reason)
+            return RoomShape()
     polygon = min(faces, key=lambda face: face.area).simplify(0)
     points = list(polygon.exterior.coords)[:-1]
     if len(points) > 128:
         notices.append("COMPLEX_BOUNDARY")
         return RoomShape()
-    labels = [(center.distance(Position(point)), text) for text, point, _ in evidence.labels if polygon.covers(Position(point))]
+    labels = [(text, point) for text, point, _ in evidence.labels if polygon.covers(Position(point))]
     if len(labels) > 1:
+        # 同名房间也可能分属两间，只有同一位置的重复文字可以视为一处。
+        if scope.seed and len(set(labels)) > 1:
+            notices.append("POINT_CONFLICT")
+            return RoomShape()
         notices.append("MULTIPLE_NAMES")
-    name = min(labels)[1] if labels else ""
+    name = min((center.distance(Position(point)), text) for text, point in labels)[1] if labels else ""
     if not name:
         notices.append("NO_NAME")
     return RoomShape(name=name, boundary=points)
@@ -169,7 +199,7 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         polygon = validate_shape(scope, corrected, tolerance.distance)
         shape = corrected.model_copy(update={"name": corrected.name.strip()})
     else:
-        shape = candidate(scope, evidence, tolerance, notices)
+        shape = candidate(scope, evidence, tolerance, notices, scale)
         polygon = Polygon(shape.boundary) if shape.boundary else None
     edges, refs, label = annotate(shape, evidence, tolerance.distance, corrected is None, notices)
     area = polygon.area * scale**2 if polygon and scale else None
@@ -182,7 +212,7 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         walls=evidence.walls,
         area_mm2=area,
         notices=notices,
-        rules_version="room-2",
+        rules_version="room-3" if scope.seed else "room-2",
         edge_sources=edges,
         opening_sources=refs,
         name_source=label,

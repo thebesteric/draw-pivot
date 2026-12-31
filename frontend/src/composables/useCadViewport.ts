@@ -92,9 +92,10 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
     }
   }
 
-  /** 释放指针后提交非空选区，普通单击按文件内的唯一编号定位。 */
-  function end(event: PointerEvent) {
+  /** 仅在未拖动且正常抬起时返回室内点，取消捕获或平移不能触发房间搜索。 */
+  function end(event: PointerEvent, capturePoint = false) {
     if (!drag || event.pointerId !== drag.pointer) return
+    let seed: Point | undefined
     if (event.type === 'pointerup') {
       move(event)
       const box = draft.value
@@ -103,11 +104,13 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
         selected.value = undefined
         picking.value = false
       } else if (!drag.moved && !picking.value) {
-        selected.value = visible.value.find(e => e.id === drag?.target)
+        if (capturePoint) seed = point(event, drag.inverse)
+        else selected.value = visible.value.find(e => e.id === drag?.target)
       }
     }
     drag = undefined
     draft.value = undefined
+    return seed
   }
 
   return { svg, picking, selected, selection, view, full, area, fit, zoom, begin, move, end }

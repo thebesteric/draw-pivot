@@ -40,6 +40,8 @@ class Settings(CadToolSettings):
     cad_personal_font_mb: int = Field(default=256, ge=1, description="每位用户个人字体库容量上限，单位为 MiB")
     cad_font_dir: Path = Field(default=Path("data/fonts/system"), description="系统预置字体目录，支持项目相对路径或绝对路径")
     cad_font_upload_dir: Path = Field(default=Path("data/fonts/uploads"), description="管理员、项目及个人上传的字体目录，支持项目相对路径或绝对路径")
+    avatar_storage_dir: Path = Field(default=Path("data/avatars"), description="用户头像存储目录，支持项目相对路径或绝对路径")
+    avatar_max_mb: int = Field(default=2, gt=0, le=10, description="单个用户头像大小上限，单位为 MiB")
     cad_timeout_seconds: int = Field(default=45, ge=1, le=150, description="单次图纸转换和提取的总时限，单位为秒")
     cad_memory_mb: int = Field(default=768, ge=128, description="单个解析子进程的内存上限，单位为 MiB")
     cad_max_entities: int = Field(default=80000, gt=0, description="单张预览允许的最大可见图元数，按图块展开后计算")

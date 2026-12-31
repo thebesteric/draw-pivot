@@ -1,10 +1,53 @@
+import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import UUID7, BaseModel, ConfigDict, Field, SecretStr
+from pydantic import UUID7, AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, SecretStr
 
 from backend.core.tokens import TokenPair
 from backend.schemas.rbac import ResourceInfo
+
+CN_PHONE_PATTERN = re.compile(r"^1[3-9]\d{9}$")
+
+
+def _normalize_optional_text(value: object) -> object:
+    """将空字符串或全空白字符串归一化为空值，保留非空值去除首尾空白。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return value
+
+
+def _validate_display_name(value: str | None) -> str | None:
+    """校验用户姓名长度并禁止控制字符。"""
+    if value is None:
+        return None
+    if len(value) > 64 or "\x00" in value:
+        raise ValueError("Display name must be at most 64 characters without NUL.")
+    return value
+
+
+def _validate_cn_phone(value: str | None) -> str | None:
+    """按中国大陆 11 位手机号规则校验非空手机号。"""
+    if value is None:
+        return None
+    if not CN_PHONE_PATTERN.fullmatch(value):
+        raise ValueError("Phone number must be a valid 11-digit Chinese mainland mobile number.")
+    return value
+
+
+OptionalDisplayName = Annotated[
+    str | None,
+    BeforeValidator(_normalize_optional_text),
+    AfterValidator(_validate_display_name),
+]
+OptionalPhone = Annotated[
+    str | None,
+    BeforeValidator(_normalize_optional_text),
+    AfterValidator(_validate_cn_phone),
+]
 
 
 class Credentials(BaseModel):
@@ -15,19 +58,69 @@ class Credentials(BaseModel):
 
 
 class Profile(BaseModel):
-    """定义允许返回的账号资料和服务端确认的管理身份。"""
+    """定义允许返回的账号资料、头像标识和服务端确认的管理身份。"""
 
     model_config = ConfigDict(from_attributes=True)
 
     id: UUID7 = Field(description="用户唯一编号")
     username: str = Field(description="当前登录用户的用户名")
+    display_name: str | None = Field(default=None, description="用户真实姓名，未填写时为空")
+    phone: str | None = Field(default=None, description="中国大陆 11 位联系手机号，未填写时为空")
+    avatar_key: str | None = Field(default=None, description="用户头像存储标识，为空时显示默认首字徽章")
     is_admin: bool = Field(description="是否允许进入管理后台，独立于业务角色与资源授权")
+    is_active: bool = Field(default=True, description="账号是否处于启用状态")
+
+
+class ProfileChangeRequestInfo(BaseModel):
+    """返回用户姓名与手机号历史变更及审核申请的变更前后对比。"""
+
+    id: UUID7 = Field(description="资料变更记录唯一编号")
+    user_id: UUID7 = Field(description="变更所属的用户编号")
+    username: str = Field(description="用户的登录用户名")
+    change_source: Literal["self_request", "admin_edit"] = Field(
+        default="self_request", description="变更来源：self_request 用户提交申请，admin_edit 管理员直接修改"
+    )
+    previous_display_name: str | None = Field(default=None, description="变更前的用户姓名快照，未填写时为空")
+    previous_phone: str | None = Field(default=None, description="变更前的手机号快照，未填写时为空")
+    current_display_name: str | None = Field(default=None, description="用户当前生效的姓名，未填写时为空")
+    current_phone: str | None = Field(default=None, description="用户当前生效的手机号，未填写时为空")
+    avatar_key: str | None = Field(default=None, description="用户当前头像标识，为空时显示默认首字徽章")
+    requested_display_name: str | None = Field(default=None, description="变更后的用户姓名，空值表示清空")
+    requested_phone: str | None = Field(default=None, description="变更后的 11 位手机号，空值表示清空")
+    status: Literal["pending", "approved", "rejected", "cancelled"] = Field(
+        description="记录状态：pending 待审核、approved 已通过、rejected 已驳回、cancelled 已取消"
+    )
+    review_note: str | None = Field(default=None, description="审核备注、驳回原因或变更说明，未填写时为空")
+    created_at: datetime = Field(description="记录创建或提交时间")
+    reviewed_at: datetime | None = Field(default=None, description="审核或生效时间，待审核时为空")
+    reviewed_by_name: str | None = Field(default=None, description="审核或操作管理员的姓名或用户名，未审核时为空")
 
 
 class CurrentProfile(Profile):
-    """向当前账号返回由角色与直接授权合并得到的资源。"""
+    """向当前账号返回合并后的生效资源以及个人资料修改申请状态。"""
 
     resources: list[ResourceInfo] = Field(description="当前生效的去重资源，未授权时为空列表")
+    latest_profile_request: ProfileChangeRequestInfo | None = Field(
+        default=None, description="当前用户最近一次姓名或手机号修改申请，用于展示待审核或驳回原因"
+    )
+
+
+class SelfProfileUpdate(BaseModel):
+    """用户提交个人姓名与手机号修改，普通用户进入审核流程，管理员直接生效。"""
+
+    model_config = ConfigDict(extra="forbid")
+    display_name: OptionalDisplayName = Field(default=None, description="期望修改后的用户姓名，留空表示清空")
+    phone: OptionalPhone = Field(default=None, description="期望修改后的中国大陆 11 位手机号，留空表示清空")
+
+
+class SelfProfileResult(BaseModel):
+    """反馈个人资料修改是否已立即生效或已提交管理员审核。"""
+
+    applied: bool = Field(description="修改是否已直接生效，普通用户提交审核时为 false")
+    profile: Profile = Field(description="当前最新生效的用户资料")
+    request: ProfileChangeRequestInfo | None = Field(
+        default=None, description="普通用户提交审核后生成的待审核申请，直接生效时为空"
+    )
 
 
 class PasswordChange(BaseModel):

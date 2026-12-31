@@ -62,6 +62,9 @@ function move(event: PointerEvent) {
       </g>
       <polygon v-if="shape.boundary.length" :points="shape.boundary.map(p => p.join(',')).join(' ')"
         fill="#10af8322" stroke="#00866a" stroke-width="3" vector-effect="non-scaling-stroke" />
+      <path v-if="result.scope.seed && !tracing" d="M0 -6L6 0 0 6 -6 0Z" aria-label="原始点选位置"
+        :transform="'translate(' + result.scope.seed.join(' ') + ') scale(' + size + ')'"
+        fill="#006b57" stroke="white" stroke-width="1.5" />
       <line v-for="seg in segments" :key="seg.i" :x1="seg.a[0]" :y1="seg.a[1]" :x2="seg.b[0]" :y2="seg.b[1]"
         :stroke="seg.kind === 'door' ? '#d65a13' : '#2362ce'" stroke-width="7" vector-effect="non-scaling-stroke" />
       <g v-for="(p, i) in shape.boundary" :key="i" :transform="'translate(' + p.join(' ') + ') scale(' + size + ' ' + -size + ')'">

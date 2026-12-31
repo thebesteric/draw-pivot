@@ -176,8 +176,11 @@ flowchart LR
 - **输入**　[证据提取](../backend/adapters/cad/room.py)复用通过鉴权和摘要核验的 CAD 预览。分析使用原图默认可见层及世界坐标，不受用户临时隐藏、配色或字体选择影响。按中英文图层名提取直墙、门窗符号和候选文字。保留块内完整路径。单次墙段、符号、房名候选各上限 800，超限要求缩小选区。
 - **空间索引**　[RoomIndex](../backend/adapters/cad/room.py)只在首次房间分析时分类图元和解码直墙路径，使用 Shapely STRtree 查询包围盒。多段线按线段再次过滤，结果依原图顺序返回。全图直线长度单独按实例路径查找，支持选区外标定。遮挡、冻结状态沿用源图定义。选区临时隐藏与显示不改变证据。
 - **缓存边界**　[PreviewCache](../backend/services/preview_cache.py)在项目鉴权、主图校验和原件摘要检查后提供进程内索引。索引键由预览版本标记和绝对到期时间组成，继承用户、文件、字体与解析参数隔离。主动刷新后按新预览重新构建。相同键的工作线程通过条件变量合并构建，失败或超预算时不留存。选区、比例、墙线修复、校正和统计均逐次计算。索引只驻留内存，预算为估算值。
-- **墙线预处理**　[墙线规则](../backend/domain/room_walls.py)仅处理分析副本。先合并水平或垂直墙段的重复、重叠与相接区间。已知比例时以 0.001 mm 数值网格构面，共线缺口不超过 1 mm 时允许连接并提示核对。较大缺口必须有横跨墙线且对齐两端的门窗证据，禁止用框选边缘补墙。未知比例按选区长边的十亿分之一处理数值误差，不启用物理补缝。斜墙参与求交，不推断斜向缝隙或错位墙角。来源匹配仍读取合并前的原始墙线。新结果记录 `room-2` 规则版本，既有快照不会自动重算。
-- **识别**　[几何规则](../backend/domain/room_recognition.py)使用 Shapely 切分交点并构面。选区中心定位闭合面，拒绝带内环、越界和超出 128 顶点的自动候选。窗洞及门洞按水平、垂直墙边投影，最多 64 个。曲墙、图层名无语义、符号跨度与洞口不一致等情况需要人工核对。未确认单位或无闭合面不计算面积。
+- **墙线预处理**　[墙线规则](../backend/domain/room_walls.py)仅处理分析副本。先合并水平或垂直墙段的重复、重叠与相接区间。已知比例时以 0.001 mm 数值网格构面，共线缺口不超过 1 mm 时允许连接并提示核对。较大缺口必须有横跨墙线且对齐两端的门窗证据，禁止用框选边缘补墙。未知比例按选区长边的十亿分之一处理数值误差，不启用物理补缝。斜墙参与求交，不推断斜向缝隙或错位墙角。来源匹配仍读取合并前的原始墙线。框选结果记录 `room-2` 规则版本，既有快照不会自动重算。
+- **室内点选**　[点选搜索](../backend/domain/room_search.py)经 `POST /api/v1/projects/{project_id}/files/{file_id}/rooms/recognize-point` 接收 `RoomPoint`。与框选共用权限、最新主图、摘要、单位和标定检查。先用原件中的直线复算自定义比例，单位未定时点选提示先标定，框选仍可分析。一次请求在线程内复用同一个索引，以点击位置向四周依次扩展 1.5、3、6、12、24 米，指正方形的半边长。逐轮提取完整原始证据，仅在还没有完整闭合面时继续。搜索框不参与补边，不跨轮累加墙线。
+- **候选筛查**　点距墙或有证据的洞口补线不超过 1 mm 时返回 `POINT_ON_WALL`。内环、内部残留墙线、多个候选或不同位置的房名返回 `POINT_CONFLICT`。默认拒绝小于 1 m²、向内收缩 250 mm 后为空的面及超过 250 m² 的面，分别提示 `POINT_TOO_SMALL`、`POINT_TOO_LARGE`。这些是减少误选细墙带、构件和整层轮廓的保守阈值，特殊房间可框选校正。达到范围上限返回 `POINT_SEARCH_LIMIT` 或 `POINT_NO_WALLS`，不返回猜测面积。证据密度上限和 128 顶点限制与框选一致。
+- **点选交互**　[视口](../frontend/src/composables/useCadViewport.ts)按按下时的 SVG 逆矩阵和向上 Y 轴计算原图点。拖动平移、指针取消和 Esc 不触发搜索。成功后沿用 [编辑器](../frontend/src/components/CadRoomEditor.vue)校正，点选坐标写入 `scope.seed`，规则版本为 `room-3`，历史快照默认无点击点。候选失败时保留已有草稿。保存仍按原有校正接口校验范围、洞口、面积和版本，不要求校正后的轮廓包含原始点。
+- **识别**　[几何规则](../backend/domain/room_recognition.py)使用 Shapely 切分交点并构面。按框选中心或室内点定位闭合面，拒绝带内环、越界和超出 128 顶点的自动候选。窗洞及门洞按水平、垂直墙边投影，最多 64 个。曲墙、图层名无语义、符号跨度与洞口不一致等情况需要人工核对。未确认单位或无闭合面不计算面积。
 - **校正**　[编辑器](../frontend/src/components/CadRoomEditor.vue)在独立 SVG 中叠加墙线、边界与门窗，使用底图的视口和坐标反变换。顶点存源图坐标，最后一点连回首点，洞口用有向边和相对位置表示。项目毫米坐标等于源坐标减选区左下角后乘以比例，快照记录正逆缩放和平移。自定义标定由源直线实例路径及实际毫米数确定。
 - **确认**　[房间服务](../backend/services/room_service.py)在长时间解析前检查编辑权，提交前再取得与上传共用的项目行锁，复核项目状态、主图及房间版本。首次确认版本从零变为一，并发冲突返回 HTTP 409，客户端保留本地校正。面积与来源由服务器重算，拒绝自交、越界、无效标定和重叠洞口。确认和项目活动时间同事务提交，保留审计账号。未确认候选只在当前视图使用。
 
@@ -185,6 +188,8 @@ flowchart LR
 - **展示**　[房间管理面板](../frontend/src/components/RoomManager.vue)在底图视口[叠加](../frontend/src/components/RoomMap.vue)边界、洞口和房名。筛选范围决定列表及合计，勾选范围决定批量定位、显隐及已选合计。净面积以平方毫米相加后换算为平方米，含重叠或多个方案时不去重。勾选和显隐为本地临时状态。
 
 **样图验算**　`dining.dwg` 外框为 6,000 × 4,200 mm，内墙净尺寸为 5,700 × 3,900 mm。候选「餐厅 01」净面积 22.23 m²，门洞 900 mm，房名来源为 `4C`，门洞来源为 `37`。移动左下角横坐标 100 mm 后净面积为 22.035 m²。[几何测试](../backend/tests/test_room_geometry.py)另验算米制 L 形房间、重复墙线、微缝阈值、斜墙、标定变换与索引隔离。真实房间的设计师标注比对待验。
+
+**点选对照（M2.1.10.4）**　以 [餐厅样图](../backend/tests/fixtures/dining.dwg) 的 (3000, 2100)、(2300, 3400) 及 (2200, 1700) 试验，均得到 22.23 m²。墙线点 (150, 1200) 与墙带点 (45, 1100) 未返回房间。使用同版《修正平面方案.dwg》原图毫米坐标，取大包厢 `4E4E` (385495.7183, 18643.3498) 和小包厢 `4E4F` (379159.7287, 18251.0601) 的文字插入点。五轮墙段数分别为 0 / 10 / 139 / 400 / 524 和 0 / 45 / 140 / 347 / 524。两处均返回 `POINT_SEARCH_LIMIT`，面积为空。该对照只检验闭合条件，缺口和复杂门窗定位留待 M2.1.10.5，设计师标注验收另计。
 
 **实图检索对照（M2.1.10.2）**　在《修正平面方案.dwg》的 58,546 个预览图元中，2,852 个进入房间索引。取大、小包厢两处房名插入点为中心，分别向四周扩展 1,500、3,500、5,000、8,000 源图单位。8 个范围的墙线、门窗符号和曲墙标记与原逐图元扫描一致，补充了“包厢”文字候选。按毫米试算，8 个范围均未得到可确认的闭合面。后续需查明门窗及非标准图层的证据缺口，不能据此推算包厢净面积。该对照只验证检索一致性，真实边界仍需人工校验。
 
@@ -252,6 +257,10 @@ Git 在 [libs/libredwg](../libs/README.md) 下管理固定版本的 Windows x64 
 
 诊断说明按需加载 `markdown-it`，仅对内置模板启用强调和换行。图纸名称、布局、外参、字体和未知问题消息只作为文本显示。导出时转义 Markdown 特殊字符，包含收起的表格和当前字体匹配结果。
 
+[圆弧、圆和椭圆](../backend/adapters/cad/parsers/curve.py)按扫角和半径估计标准三次贝塞尔的径向偏差，椭圆取长半轴作为放大系数。以 0.01 图纸单位为细分目标，分段数最多为按 90° 分段时的两倍。保留整图点数和响应体积预算，极大半径下可能超过细分目标。不得用打印折线替换源曲线。
+
+[填充解析](../backend/adapters/cad/parsers/hatch.py)按基线距离分组，对交点沿图案线方向排序，再按奇偶规则配对并使用同一基线原点分解虚线。近竖线横坐标的微小扰动不会改变孔洞顺序。每组基线交点数限制为可输出线段预算的四倍。双色线性渐变从原始填充的对象坐标出发，利用直接父参照的累计矩阵变换等色线，按其法向投影真实边界。该处理兼顾嵌套、镜像、非等比缩放和斜向边界。
+
 [渲染器](../backend/adapters/cad/renderers/svg.py) 保留填充轮廓，单独输出线性渐变和裁剪后的图案线。图案在对象坐标系中与边界及孤岛求交，再变换到世界坐标，避免按屏幕缩放改变图案间距。单个图案超过 3 万条线段或剩余点预算时仅显示轮廓，并在预检中提示。非常规渐变按实色近似显示。
 
 [浏览器底图](../frontend/src/components/CadEntities.vue) 按模型空间和块的重绘顺序交错绘制文字、填充、遮罩和线条。遮罩使用背景色覆盖此前绘制的对象，底层几何仍保留在源图快照中。Defpoints 定义点默认隐藏，显隐开关同时影响查找和选区计数。
@@ -268,13 +277,13 @@ Git 在 [libs/libredwg](../libs/README.md) 下管理固定版本的 Windows x64 
 
 [字体存储](../backend/storage/fonts.py) 根据 `s_cad_fonts.source` 选择根目录，再拼接 `storage_key` 定位文件。预置字体使用 `local` 和原始磁盘文件名，根目录为 `CAD_FONT_DIR`（默认 `data/fonts/system`）。管理员、项目和个人上传使用 `upload` 和服务端生成的 UUID 文件名，根目录为 `CAD_FONT_UPLOAD_DIR`（默认 `data/fonts/uploads`）。数据库不保存机器上的绝对路径。两个目录独立于项目原件目录 `FILE_STORAGE_ROOT`（默认 `data/projects`），启动配置校验会拒绝将上传目录同时用作预置目录，防止个人字体被公开登记。
 
-[字体接口](../backend/api/v1/fonts.py) 中的 `/api/v1/cad-fonts` 仅供管理员维护系统库。`/api/v1/me/cad-fonts` 从登录身份确定所有者，GET 返回个人条目、只读系统条目、用量和配额，POST 接收文件与授权声明，PUT 和 DELETE 以个人归属编号启停或删除。上传先校验文件头和大小，在受限子进程试绘，再通过事务级目录锁串行检查配额、复用内容并登记归属。最后一处归属删除提交后才清理上传副本。管理员停用系统物理文件对相同摘要的项目、个人归属也生效。
+[字体接口](../backend/api/v1/fonts.py) 中的 `/api/v1/cad-fonts` 仅供管理员维护系统库。`/api/v1/me/cad-fonts` 从登录身份确定所有者，GET 返回个人条目、只读系统条目、用量和配额，POST 接收文件与授权声明，PUT 和 DELETE 以个人归属编号启停或删除。三类字体库均提供 `POST .../batch` 批量接口，按顺序逐项校验并独立提交多选字体的授权确认（支持勾选 `also_enable` 决定是否同时启用停用项）、批量启用、批量停用或（非系统库）批量移除，单项失败记录明细而不回滚其余成功项。上传先校验文件头和大小，在受限子进程试绘，再通过事务级目录锁串行检查配额、复用内容并登记归属。最后一处归属删除提交后才清理上传副本。管理员停用系统物理文件对相同摘要的项目、个人归属也生效。
 
 项目字体使用 `/api/v1/projects/{project_id}/cad-fonts`，GET 查看归属与配额，POST 上传，PUT、DELETE 按归属编号启停或删除。沿用项目访问规则。只读成员和已完成项目只能查看。上传试绘前验证权限，写事务重新锁定项目并检查权限和完成状态，再获取目录锁。个人和项目配额独立，分别由 `CAD_PERSONAL_FONT_MB`、`CAD_PROJECT_FONT_MB` 配置，均默认 256 MiB，停用项仍计入。
 
 预览先校验项目权限，再按项目、查看者个人、系统库顺序匹配同名启用项，保证共享字库优先。`system_fonts_only=true` 跳过项目和个人库。子进程按需核对摘要，预检在 `font_dependencies[].scope_type` 标注来源，`missing_samples` 保留最多 8 个缺字样例。缺字不阻止预览。多行文字使用样式字宽系数，换行框宽度单独处理。竖排按样式和显式书写方向识别，字格从上到下、逐列向左，标记 `VERTICAL_TEXT`。旋转横排仍沿自身基线排列。
 
-[自动刷新](../frontend/src/composables/useFontRefresh.ts)使用预览的 `font_revision` 与 [GET 目录版本](../backend/api/v1/workspace.py) `/api/v1/projects/{project_id}/cad-fonts/revision` 对照。后者先鉴权，按同一字体模式对目录名称、可用状态、摘要和来源按匹配顺序取哈希，无需打开 DWG。版本覆盖整个有效目录，未被当前图纸直接引用的字体也可能影响缺字替代。服务端预览缓存另外检查磁盘状态，当前 `PREVIEW_VERSION` 为 4。
+[自动刷新](../frontend/src/composables/useFontRefresh.ts)使用预览的 `font_revision` 与 [GET 目录版本](../backend/api/v1/workspace.py) `/api/v1/projects/{project_id}/cad-fonts/revision` 对照。后者先鉴权，按同一字体模式对目录名称、可用状态、摘要和来源按匹配顺序取哈希，无需打开 DWG。版本覆盖整个有效目录，未被当前图纸直接引用的字体也可能影响缺字替代。服务端预览缓存另外检查磁盘状态，当前 `PREVIEW_VERSION` 为 5。
 
 同页事件和跨标签时间戳只触发检查，焦点恢复及页面重新可见时补查，可见期间每 30 秒复核。合并连续请求，只对目录版本变化的当前预览重新取图。同一原件摘要下保留视野、显示设置和房间草稿，跨版本不自动替换。网络错误保留视图并重试，服务端确认项目或图纸不再可访问时清空预览。手动刷新仍绕过缓存。
 
@@ -397,7 +406,7 @@ LangGraph 管理主流程，LangChain 将模型结果约束为可验证字段。
 
 FastAPI 同步表结构后调用 [initialize_resources](../backend/services/rbac_service.py)。启动只补齐资源，不创建用户、角色或授权，不恢复已有账号的管理员身份。全部角色由业务定义，名称不具有特殊含义。
 
-管理身份独立于业务角色，避免通过修改角色或直接绑定资源取得后台权限。前端在头像菜单中提供「Admin 管理后台」，进入 `/admin`、`/admin/roles`、`/admin/resources` 前重新获取当前身份，旧地址 `/users` 重定向到 `/admin`。登录和 `/auth/me` 返回 `is_admin` 与生效的 `resources`，令牌中不缓存管理身份。服务端对所有管理接口使用本次会话查得的身份鉴权。
+管理身份独立于业务角色，避免通过修改角色或直接绑定资源取得后台权限。前端在头像菜单中提供「Admin 管理后台」和「个人资料」，进入 `/admin`、`/admin/roles`、`/admin/resources`、`/admin/fonts` 前重新获取当前身份，旧地址 `/users` 重定向到 `/admin`。头像文件保存在独立目录 `AVATAR_STORAGE_DIR`（默认 `data/avatars/`），仅允许校验文件头通过的 PNG、JPG、WebP（上限 2 MiB），前端通过 `UserAvatar` 携带 Bearer 令牌读取并按 `avatar_key` 内存缓存。普通用户修改姓名或中国大陆 11 位手机号及管理员直接编辑均在 `s_profile_change_requests` 留存变更前后快照（单用户至多保留一条 `pending` 申请），点击用户可在右侧抽屉按用户维度查看历史变更并审核待审申请；管理员直接编辑用户资料时自动作废旧的待审核申请。登录和 `/auth/me` 返回 `is_admin`、最新个人资料申请与生效的 `resources`，令牌中不缓存管理身份。服务端对所有管理接口使用本次会话查得的身份鉴权。
 
 | 账号 | 可执行操作 |
 | --- | --- |
@@ -432,7 +441,12 @@ FastAPI 同步表结构后调用 [initialize_resources](../backend/services/rbac
 | `POST /auth/login` | 提交用户名和密码，返回 `user`、`token_type`、`access_token`、`refresh_token`、`access_expires_at` 和 `refresh_expires_at` |
 | `GET /auth/me`、`POST /auth/logout` | 获取当前用户、注销会话。注销成功返回 200，`data` 为 `null` |
 | `PUT /auth/password` | 提交 `current_password`、`new_password` 修改本人密码并撤销所有会话 |
-| `GET /users`、`POST /users` | 列出公开账号资料，或用 `username`、`password` 创建无系统授权的普通用户。用户、角色、资源创建成功均返回 201 |
+| `PUT /auth/me/profile`、`DELETE /auth/me/profile-request` | 提交或撤回本人姓名与 11 位大陆手机号修改；普通用户进入管理员审核队列，管理员直接生效 |
+| `PUT /auth/me/avatar`、`DELETE /auth/me/avatar` | 上传、更换或清除本人头像（PNG/JPG/WebP，上限 2 MiB），立即生效 |
+| `GET /users`、`POST /users` | 列出账号资料、角色与待审状态，或用 `username`、`password` 及可选 `display_name`、`phone` 创建普通用户。创建成功返回 201 |
+| `PUT /users/{id}/profile`、`GET/PUT/DELETE /users/{id}/avatar` | 管理员编辑目标用户姓名与手机号、设置或清除头像；已登录用户经 Bearer 鉴权读取头像图片 |
+| `GET /users/{id}/profile-history`、`GET /profile-requests`、`PUT /profile-requests/{id}/review` | 按用户维度查询姓名与手机号历史变更快照及待审申请，并通过或驳回待审核申请 |
+| `POST /cad-fonts/batch`、`POST /me/cad-fonts/batch`、`POST /projects/{id}/cad-fonts/batch` | 按 `action`（`confirm_license`/`enable`/`disable`/`delete`）批量处理多选字体，返回成功与失败明细 |
 | `PUT /users/{id}/admin` | 仅 `root` 可提交布尔字段 `is_admin` 设置其他用户的管理身份，返回更新后的账号资料 |
 | `PUT /users/{id}/password` | 提交 `new_password` 重置其他用户密码，普通管理员不能重置管理员密码 |
 | `GET /users/{id}/grants`、`PUT /users/{id}/grants` | 查询或完整替换 `role_ids` 和直接授予的 `resource_ids`，空数组清除对应授权 |
@@ -483,7 +497,7 @@ FastAPI 同步表结构后调用 [initialize_resources](../backend/services/rbac
 
 | 记录 | 用途 |
 |---|---|
-| `s_users`、`s_sessions` | 唯一用户名、密码哈希、账号状态、管理员标记 `is_admin`、会话有效期及注销记录 |
+| `s_users`、`s_profile_change_requests`、`s_sessions` | 唯一用户名、可选姓名/手机号/头像键、密码哈希、账号状态、管理标记、资料修改审核申请、会话有效期及注销记录 |
 | `s_roles`、`s_resources` | 业务角色与资源目录，角色名与资源名各自唯一，资源类型与标识组合唯一 |
 | `s_cad_fonts` | 字体物理文件名、类型、存储键、唯一摘要、来源与全局启用状态 |
 | `r_cad_font_scopes` | 系统、项目或个人字体归属、匹配名称、授权声明与范围内启用状态 |

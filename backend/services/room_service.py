@@ -6,8 +6,9 @@ from anyio import to_thread
 from shapely import Polygon, STRtree
 from shapely.errors import GEOSException
 
-from backend.domain.room import RoomResult, RoomScope, RoomShape
+from backend.domain.room import RoomPoint, RoomResult, RoomScope, RoomShape
 from backend.domain.room_recognition import RoomError, analyze
+from backend.domain.room_search import search_room
 from backend.schemas.room import GroupBasis, GroupEdit, GroupInput, GroupView, Overlap, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
 from backend.services.cad_service import CadService
 from backend.services.errors import Conflict, InvalidMaterial, NotFound
@@ -16,12 +17,16 @@ from backend.storage.preview_cache import CachedPreview
 from backend.storage.schema import DrawingScope, ProjectRoom
 
 
-def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope, shape: RoomShape | None) -> RoomResult:
-    """在线程中提取选区证据并分析，隔离几何引擎的内部错误。"""
+def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope | RoomPoint, shape: RoomShape | None) -> RoomResult:
+    """在线程中按点或选区分析，复用一次原件校验和索引，隔离几何引擎的内部错误。"""
     if entry.drawing.report.source_sha256 != scope.sha256:
         raise Conflict("ROOM_STALE", "Drawing checksum has changed.")
     try:
-        return analyze(scope, cache.room_index(entry).collect(scope), shape)
+        index = cache.room_index(entry)
+        if isinstance(scope, RoomPoint):
+            length = index.reference_length(scope.calibration.entity_id) if scope.calibration else None
+            return search_room(scope, index.collect, length)
+        return analyze(scope, index.collect(scope), shape)
     except RoomError as exc:
         raise InvalidMaterial(str(exc), "Invalid room analysis input.") from exc
     except (GEOSException, ArithmeticError, ValueError) as exc:
@@ -168,8 +173,8 @@ class RoomService:
         await self.workspace.db.delete(row)
         await self.workspace.db.commit()
 
-    async def recognize(self, project_id: UUID, file_id: UUID, scope: RoomScope, shape: RoomShape | None = None) -> RoomResult:
-        """仅生成候选，不写入数据库，不在昂贵的解析期间锁定项目。"""
+    async def recognize(self, project_id: UUID, file_id: UUID, scope: RoomScope | RoomPoint, shape: RoomShape | None = None) -> RoomResult:
+        """点选、框选及校正共用最新主图检查，此处不保存候选或锁定项目。"""
         if not await self._main(project_id, file_id):
             raise Conflict("ROOM_STALE", "A newer main drawing exists.")
         entry, _ = await self.cad.preview(project_id, file_id)

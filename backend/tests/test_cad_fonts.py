@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.schema import CreateSchema
+from uuid_utils.compat import uuid7
 
 from backend.adapters.cad.fonts import FontRegistry
 from backend.api.v1.auth import current_user
@@ -228,6 +229,45 @@ async def check_font_library(tmp_path, monkeypatch):
                 assert refused.status_code == 403 and refused.json()["data"]["code"] == "FONT_BLOCKED"
                 assert (await client.delete(duplicate)).is_success
                 assert len(list(uploads.iterdir())) == 1
+
+                # 验证多选批量确认授权（含“同时启用”开关）、批量启停、单项容错及批量移除。
+                profile = admin
+                local_id = local.rsplit("/", 1)[-1]
+                assert (await client.post(url + "/batch", json={
+                    "font_ids": [local_id], "action": "confirm_license", "license_confirmed": False, "also_enable": False
+                })).status_code == 422
+                assert (await client.post(url + "/batch", json={
+                    "font_ids": [local_id], "action": "delete"
+                })).status_code == 403
+                missing_id = str(uuid7())
+                confirm_only = (await client.post(url + "/batch", json={
+                    "font_ids": [local_id, missing_id],
+                    "action": "confirm_license",
+                    "license_confirmed": True,
+                    "also_enable": False,
+                })).json()["data"]
+                assert len(confirm_only["succeeded"]) == 1
+                assert confirm_only["succeeded"][0]["license_confirmed"] is True
+                assert confirm_only["succeeded"][0]["is_enabled"] is False
+                assert len(confirm_only["failed"]) == 1 and confirm_only["failed"][0]["code"] == "FONT_NOT_FOUND"
+
+                confirm_enable = (await client.post(url + "/batch", json={
+                    "font_ids": [local_id, item["id"]],
+                    "action": "confirm_license",
+                    "license_confirmed": True,
+                    "also_enable": True,
+                })).json()["data"]
+                assert len(confirm_enable["succeeded"]) == 2
+                assert all(x["license_confirmed"] and x["is_enabled"] for x in confirm_enable["succeeded"])
+
+                profile = first
+                extra = (await client.post(mine, files=custom, data=confirmed)).json()["data"]
+                removed_batch = (await client.post(mine + "/batch", json={
+                    "font_ids": [extra["id"], missing_id],
+                    "action": "delete",
+                })).json()["data"]
+                assert removed_batch["deleted_ids"] == [extra["id"]]
+                assert len(removed_batch["failed"]) == 1
             await conn.rollback()
     finally:
         await engine.dispose()

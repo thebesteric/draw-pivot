@@ -5,7 +5,7 @@ import { ElIcon } from 'element-plus'
 import { errorMessage } from '../api'
 import { roomApi, type Calibration, type DrawingGroup, type GroupInput, type RoomCatalog,
   type RoomDetail, type RoomResult, type RoomSummary } from '../api/room'
-import type { Bounds } from '../types/cad'
+import type { Bounds, Point } from '../types/cad'
 import CadRoomEditor from './CadRoomEditor.vue'
 import RoomGroups from './RoomGroups.vue'
 import RoomMap from './RoomMap.vue'
@@ -23,7 +23,7 @@ const props = defineProps<{
   picking: boolean
 }>()
 const emit = defineEmits<{
-  close: []; select: []; restore: [result: RoomResult]; fit: [bounds: Bounds]
+  close: []; select: []; point: []; restore: [result: RoomResult]; fit: [bounds: Bounds]
   basis: [value: NonNullable<DrawingGroup['basis']>]
 }>()
 const controller = new AbortController()
@@ -149,7 +149,11 @@ function close() {
   if (busy.value || (editing.value && !editor.value?.close())) return
   emit('close')
 }
-defineExpose({ close })
+/** 只把点击位置交给当前编辑器，列表状态不发起识别。 */
+function recognizePoint(point: Point) {
+  if (editing.value) void editor.value?.recognizePoint(point)
+}
+defineExpose({ close, recognizePoint })
 
 /** 删除前明确房名与分组，不使用名称作为数据库定位条件。 */
 function remove(room: RoomSummary) {
@@ -186,7 +190,7 @@ onBeforeUnmount(() => controller.abort())
   <RoomMap v-if="visible.length" :rooms="visible" :colors="colors" :selected="selected" :view="view" :ratio="ratio" />
   <CadRoomEditor v-if="editing" ref="editor" v-bind="props" :writable="editable && !busy" :groups="catalog.groups"
     :room-id="activeId" :initial-group="matching.length === 1 ? matching[0]?.id : undefined"
-    @close="editing = false" @select="emit('select')" @fit="emit('fit', $event)" @restore="emit('restore', $event)"
+    @close="editing = false" @select="emit('select')" @point="emit('point')" @fit="emit('fit', $event)" @restore="emit('restore', $event)"
     @basis="emit('basis', $event)" @saved="saved" />
   <section v-else-if="!picking" class="manager" :class="{ compact }" aria-label="房间管理">
     <header>

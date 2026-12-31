@@ -15,6 +15,7 @@ export const router = createRouter({
         { path: 'projects', name: 'projects', component: ProjectsView },
         { path: 'my-fonts', name: 'my-fonts', component: () => import('../views/MyFontsView.vue') },
         { path: 'projects/:projectId', name: 'project', component: ProjectDetailView },
+        { path: 'admin/approvals', redirect: '/admin' },
         { path: 'admin/:section(users|roles|resources|fonts)?', name: 'admin', component: () => import('../views/AdminView.vue') },
         { path: 'users', redirect: '/admin' },
       ],

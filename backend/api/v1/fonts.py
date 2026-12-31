@@ -9,7 +9,14 @@ from pydantic import UUID7
 
 from backend.api.v1.auth import CurrentUser
 from backend.core.config import Settings, get_settings
-from backend.schemas.fonts import FontInfo, FontUpdate, PersonalFonts, ProjectFonts
+from backend.schemas.fonts import (
+    FontBatchRequest,
+    FontBatchResult,
+    FontInfo,
+    FontUpdate,
+    PersonalFonts,
+    ProjectFonts,
+)
 from backend.schemas.rbac import Directory
 from backend.services.errors import UploadTooLarge
 from backend.services.font_service import FontService
@@ -58,6 +65,12 @@ async def update_font(font_id: UUID7, data: FontUpdate, service: Fonts) -> R[Fon
     return R[FontInfo].success(data=await service.update(font_id, data))
 
 
+@router.post("/batch")
+async def batch_fonts(data: FontBatchRequest, service: Fonts) -> R[FontBatchResult]:
+    """批量确认系统字体授权、启用或停用，单项失败不影响其余项。"""
+    return R[FontBatchResult].success(data=await service.batch(data))
+
+
 @personal_router.get("")
 async def my_fonts(service: Personal) -> R[PersonalFonts]:
     """返回个人字体、只读系统目录和本人的容量信息。"""
@@ -81,6 +94,12 @@ async def remove_my_font(font_id: UUID7, service: Personal) -> R[None]:
     """删除当前用户的字体归属，不影响他人的绑定。"""
     await service.remove(font_id)
     return R[None].success()
+
+
+@personal_router.post("/batch")
+async def batch_my_fonts(data: FontBatchRequest, service: Personal) -> R[FontBatchResult]:
+    """批量启用、停用或移除本人拥有的字体。"""
+    return R[FontBatchResult].success(data=await service.batch(data))
 
 
 def project_service(project_id: UUID7, db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]) -> FontService:
@@ -114,3 +133,9 @@ async def remove_project_font(font_id: UUID7, service: ProjectLibrary) -> R[None
     """移除项目绑定，保留其他归属。"""
     await service.remove(font_id)
     return R[None].success()
+
+
+@project_router.post("/batch")
+async def batch_project_fonts(data: FontBatchRequest, service: ProjectLibrary) -> R[FontBatchResult]:
+    """批量启用、停用或移除当前项目的共享字体。"""
+    return R[FontBatchResult].success(data=await service.batch(data))

@@ -99,4 +99,73 @@ def test_curves_and_short_segments(tmp_path):
                 t = step / 100
                 weights = [(1 - t) ** 3, 3 * t * (1 - t) ** 2, 3 * t * t * (1 - t), t**3]
                 x, y = (sum(w * v for w, v in zip(weights, axis, strict=True)) for axis in zip(*coords[i : i + 4], strict=True))
-                assert abs(math.hypot(x, y / ratio) - 1000) < 0.28
+                assert abs(math.hypot(x, y / ratio) - 1000) < 0.01
+
+
+@pytest.mark.parametrize("rotation,scale,expected", [(270, 1, (0, -10)), (90, -1, (0, -10)), (0, -2, (-20, 0))])
+def test_gradient_in_nested_block(tmp_path, rotation, scale, expected):
+    """块参照旋转和镜像后，渐变的暗端、亮端跟随局部坐标轴，内层平移不重复应用。"""
+    doc = ezdxf.new()
+    tile = doc.blocks.new("tile")
+    hatch = tile.add_hatch()
+    hatch.set_gradient(color1=(0, 127, 0), color2=(0, 204, 0))
+    hatch.paths.add_polyline_path([(0, 0), (10, 0), (10, 4), (0, 4)], is_closed=True)
+    group = doc.blocks.new("group")
+    group.add_blockref("tile", (1, 2))
+    top = doc.modelspace().add_blockref("group", (80, 50), dxfattribs={"rotation": rotation, "xscale": scale})
+    result = preview(doc, tmp_path)
+    gradient = result.gradients[top.dxf.handle + "/1/1"]
+    assert gradient.start == pytest.approx(tuple(top.matrix44().transform((1, 4, 0)))[:2])
+    assert tuple(b - a for a, b in zip(gradient.start, gradient.end, strict=True)) == pytest.approx(expected)
+    assert (gradient.first.lower(), gradient.last.lower()) == ("#007f00", "#00cc00")
+
+
+def test_gradient_projection_and_stretch(tmp_path):
+    """斜向色带只覆盖三角形实际投影，非等比拉伸时保持原来的等色线。"""
+    doc = ezdxf.new()
+    tile = doc.blocks.new("triangle")
+    hatch = tile.add_hatch()
+    hatch.set_gradient(rotation=45)
+    hatch.paths.add_polyline_path([(0, 0), (10, 0), (0, 10)], is_closed=True)
+    doc.modelspace().add_blockref("triangle", (0, 0), dxfattribs={"xscale": 2})
+    result = preview(doc, tmp_path)
+    (gradient,) = result.gradients.values()
+    dx, dy = (b - a for a, b in zip(gradient.start, gradient.end, strict=True))
+    # 亮端应同时经过拉伸后三角形的两个非原点顶点。
+    assert (dx, dy) == pytest.approx((4, 8))
+    assert gradient.start[0] * dx + gradient.start[1] * dy == pytest.approx(0)
+
+
+def test_nearly_vertical_hatch_hole_at_large_coordinates(tmp_path):
+    """竖向图案穿过孔洞时，极小的横向舍入误差不能导致跨孔连线。"""
+    doc = ezdxf.new()
+    hatch = doc.modelspace().add_hatch()
+    hatch.set_pattern_fill("CUSTOM", style=0, definition=[(90, (0, 0), (-150, 0), [])])
+    for a, b, flags in [(0, 2000, 1), (400, 1600, 0)]:
+        hatch.paths.add_polyline_path([(390000 + x, 20000 + y) for x, y in [(a, a), (b, a), (b, b), (a, b)]], is_closed=True, flags=flags)
+    result = preview(doc, tmp_path)
+    path = result.patterns[hatch.dxf.handle]
+    assert path
+    split = 0
+    for segment in path.split("M")[1:]:
+        x, y, u, v = map(float, re.split("[,L]", segment))
+        if 390400 < x < 391600:
+            assert u == pytest.approx(x)
+            assert max(y, v) <= 20400.00001 or min(y, v) >= 21599.99999
+            split += 1
+    assert split == 16
+
+
+def test_wrapped_arc_and_large_circle(tmp_path):
+    """跨过零度的圆弧按实际扫角细分，整圆在限制控制点数量的同时保留原始半径。"""
+    doc = ezdxf.new()
+    model = doc.modelspace()
+    model.add_arc((0, 0), 1500, 350, 10)
+    model.add_circle((0, 0), 1500)
+    arc, circle = preview(doc, tmp_path).entities
+    assert arc.path.count("C") == 1
+    assert arc.bounds.min[0] == pytest.approx(1500 * math.cos(math.radians(10)))
+    assert arc.bounds.max[0] == pytest.approx(1500)
+    assert 4 < circle.path.count("C") <= 8
+    assert circle.bounds.min == pytest.approx((-1500, -1500))
+    assert circle.bounds.max == pytest.approx((1500, 1500))

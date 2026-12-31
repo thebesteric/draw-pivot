@@ -14,10 +14,12 @@ from uuid_utils.compat import uuid7
 from backend import create_user
 from backend.core.security import passwords
 from backend.domain.resources import BUSINESS_RESOURCES
-from backend.schemas.rbac import ResourceCreate, UserCreate
+from backend.schemas.auth import SelfProfileUpdate
+from backend.schemas.rbac import ProfileReviewDecision, ResourceCreate, UserCreate
 from backend.services.auth_service import AuthService
-from backend.services.errors import Conflict
+from backend.services.errors import Conflict, InvalidMaterial
 from backend.services.rbac_service import initialize_resources
+from backend.storage.avatars import validate_avatar
 from backend.storage.schema import Resource, Role, User
 from backend.tests.test_projects import project_api, requires_db
 
@@ -54,13 +56,39 @@ def test_business_resource_catalog():
 
 
 def test_account_inputs():
-    """核对账号边界、密码遮蔽及资源类型限制。"""
-    data = {"username": "  designer  ", "password": "test-only-password"}
+    """核对账号边界、密码遮蔽、大陆手机号校验、头像魔数校验及资源类型限制。"""
+    data = {"username": "  designer  ", "password": "test-only-password", "display_name": "  林清浅  ", "phone": " 13800138000 "}
     user = UserCreate(**data)
     assert user.username == "designer" and data["password"] not in repr(user)
-    for extra in ({"username": " "}, {"password": "short"}, {"role_ids": []}, {"is_active": True}, {"is_admin": True}):
+    assert user.display_name == "林清浅" and user.phone == "13800138000"
+    empty_optional = UserCreate(username="guest", password="test-only-password", display_name="  ", phone="  ")
+    assert empty_optional.display_name is None and empty_optional.phone is None
+    for extra in (
+        {"username": " "},
+        {"password": "short"},
+        {"phone": "12345678901"},
+        {"phone": "1380013800"},
+        {"phone": "138001380000"},
+        {"phone": "23800138000"},
+        {"role_ids": []},
+        {"is_active": True},
+        {"is_admin": True},
+    ):
         with pytest.raises(ValidationError):
             UserCreate(**(data | extra))
+    with pytest.raises(ValidationError):
+        SelfProfileUpdate(display_name="张三", phone="invalid-phone")
+    assert ProfileReviewDecision(approved=False, review_note="  ").review_note is None
+    assert validate_avatar("pic.PNG", b"\x89PNG\r\n\x1a\nxxxx") == ".png"
+    assert validate_avatar("pic.jpeg", b"\xff\xd8\xff\xe0xxxx") == ".jpg"
+    assert validate_avatar("pic.webp", b"RIFF1234WEBPxxxx") == ".webp"
+    for bad_name, bad_head in (
+        ("x.svg", b"<svg></svg>"),
+        ("x.png", b"not-a-png"),
+        ("x.png", b""),
+    ):
+        with pytest.raises(InvalidMaterial):
+            validate_avatar(bad_name, bad_head)
     with pytest.raises(ValidationError):
         ResourceCreate(resource_name="未定义", resource_value="x", resource_type="unknown")
 
@@ -123,7 +151,15 @@ async def check_rbac(monkeypatch):
         assert sorted(r.status_code for r in results) == [201, 409]
         result = next(r for r in results if r.status_code == 201)
         assert result.json()["code"] == result.json()["http_status"] == 201
-        assert set(result.json()["data"]) == {"id", "username", "is_admin"}
+        assert set(result.json()["data"]) == {
+            "id",
+            "username",
+            "display_name",
+            "phone",
+            "avatar_key",
+            "is_admin",
+            "is_active",
+        }
         assert result.json()["data"]["is_admin"] is False
         assert account["password"] not in result.text
         async with sessions() as db:
@@ -312,3 +348,126 @@ async def check_admin_boundaries(monkeypatch):
         assert (await manager.get(USERS)).status_code == 401
         assert not (await login(manager, "other", "password-test"))["user"]["is_admin"]
         assert (await manager.get(USERS)).status_code == 403
+
+
+@requires_db
+def test_profile_avatar_and_approval(tmp_path, monkeypatch):
+    """验证用户姓名、手机号、头像上传与普通用户修改资料的管理员审核流程。"""
+    asyncio.run(check_profile_avatar_and_approval(tmp_path, monkeypatch))
+
+
+async def check_profile_avatar_and_approval(tmp_path, monkeypatch):
+    """覆盖创建附带资料、头像鉴权读取与替换、普通用户提交审核、驳回、重提与通过。"""
+    from backend.core.config import Settings, get_settings
+    from backend.main import app
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    async with project_api(monkeypatch) as (root, member, sessions, _):
+        settings = Settings(avatar_storage_dir=tmp_path / "avatars")
+        monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+        secret = secrets.token_urlsafe()
+        async with sessions() as db:
+            await AuthService(db, settings).create_root(secret)
+
+        login = (await root.post(LOGIN, json={"username": "root", "password": secret})).json()["data"]
+        root.headers["Authorization"] = f"Bearer {login['access_token']}"
+
+        # 管理员创建带姓名与手机号的用户，并直接上传/读取/删除头像。
+        created = (
+            await root.post(
+                USERS,
+                json={
+                    "username": "linqq",
+                    "password": "temporary-password",
+                    "display_name": "林清浅",
+                    "phone": "13800138001",
+                },
+            )
+        ).json()["data"]
+        assert created["display_name"] == "林清浅" and created["phone"] == "13800138001"
+        assert created["avatar_key"] is None
+
+        bad_avatar = await root.put(
+            f"{USERS}/{created['id']}/avatar",
+            files={"file": ("evil.svg", b"<svg/>", "image/svg+xml")},
+        )
+        assert bad_avatar.status_code == 422 and bad_avatar.json()["data"]["code"] == "AVATAR_INVALID"
+
+        uploaded = await root.put(
+            f"{USERS}/{created['id']}/avatar",
+            files={"file": ("face.png", png_bytes, "image/png")},
+        )
+        assert uploaded.status_code == 200
+        avatar_key = uploaded.json()["data"]["avatar_key"]
+        assert avatar_key and (tmp_path / "avatars" / avatar_key).is_file()
+
+        fetched = await root.get(f"{USERS}/{created['id']}/avatar")
+        assert fetched.status_code == 200 and fetched.content == png_bytes
+        assert fetched.headers["x-content-type-options"] == "nosniff"
+
+        cleared = await root.delete(f"{USERS}/{created['id']}/avatar")
+        assert cleared.status_code == 200 and cleared.json()["data"]["avatar_key"] is None
+        assert not (tmp_path / "avatars" / avatar_key).exists()
+        assert (await root.get(f"{USERS}/{created['id']}/avatar")).status_code == 404
+
+        # 普通用户自助换头像立即生效，改姓名和手机号进入管理员审核队列。
+        self_avatar = await member.put(
+            f"{API}/auth/me/avatar",
+            files={"file": ("me.png", png_bytes, "image/png")},
+        )
+        assert self_avatar.status_code == 200 and self_avatar.json()["data"]["avatar_key"]
+
+        bad_phone = await member.put(f"{API}/auth/me/profile", json={"display_name": "周砚", "phone": "12345"})
+        assert bad_phone.status_code == 422
+
+        req1 = await member.put(f"{API}/auth/me/profile", json={"display_name": "周砚", "phone": "13912345678"})
+        assert req1.status_code == 200
+        req1_data = req1.json()["data"]
+        assert req1_data["applied"] is False
+        assert req1_data["profile"]["display_name"] is None
+        assert req1_data["request"]["status"] == "pending"
+        assert req1_data["request"]["requested_display_name"] == "周砚"
+
+        # 重复提交覆盖同一待审核申请，不产生多条 pending。
+        req2 = await member.put(f"{API}/auth/me/profile", json={"display_name": "周砚之", "phone": "13912345679"})
+        assert req2.status_code == 200 and req2.json()["data"]["request"]["id"] == req1_data["request"]["id"]
+        requests = (await root.get(f"{API}/profile-requests")).json()["data"]
+        assert len(requests) == 1 and requests[0]["requested_display_name"] == "周砚之"
+
+        # 管理员驳回后，用户在 /auth/me 中可见驳回原因；再次提交并由管理员通过后正式生效。
+        rejected = await root.put(
+            f"{API}/profile-requests/{requests[0]['id']}/review",
+            json={"approved": False, "review_note": "请核对手机号"},
+        )
+        assert rejected.status_code == 200 and rejected.json()["data"]["status"] == "rejected"
+        assert (await member.get(ME)).json()["data"]["latest_profile_request"]["review_note"] == "请核对手机号"
+        assert (await root.put(f"{API}/profile-requests/{requests[0]['id']}/review", json={"approved": True})).status_code == 409
+
+        req3 = await member.put(f"{API}/auth/me/profile", json={"display_name": "周砚", "phone": "13912345678"})
+        new_req_id = req3.json()["data"]["request"]["id"]
+        approved = await root.put(f"{API}/profile-requests/{new_req_id}/review", json={"approved": True})
+        assert approved.status_code == 200 and approved.json()["data"]["status"] == "approved"
+        me_after = (await member.get(ME)).json()["data"]
+        assert me_after["display_name"] == "周砚" and me_after["phone"] == "13912345678"
+
+        # 管理员后台编辑用户资料也会记录变更前后快照，按用户维度可查完整历史。
+        edited = await root.put(
+            f"{USERS}/{me_after['id']}/profile",
+            json={"display_name": "周砚·主案", "phone": "13912345678"},
+        )
+        assert edited.status_code == 200 and edited.json()["data"]["display_name"] == "周砚·主案"
+        history = (await root.get(f"{USERS}/{me_after['id']}/profile-history")).json()["data"]
+        assert len(history) == 3
+        assert history[0]["change_source"] == "admin_edit"
+        assert history[0]["previous_display_name"] == "周砚"
+        assert history[0]["requested_display_name"] == "周砚·主案"
+        assert history[1]["status"] == "approved" and history[1]["previous_display_name"] is None
+        assert history[2]["status"] == "rejected" and history[2]["review_note"] == "请核对手机号"
+
+        # 管理员本人修改资料直接生效，并同步记录到本人的变更历史。
+        root_update = await root.put(f"{API}/auth/me/profile", json={"display_name": "总控管理员", "phone": "13600001111"})
+        assert root_update.status_code == 200 and root_update.json()["data"]["applied"] is True
+        assert (await root.get(ME)).json()["data"]["display_name"] == "总控管理员"
+        root_id = (await root.get(ME)).json()["data"]["id"]
+        root_history = (await root.get(f"{USERS}/{root_id}/profile-history")).json()["data"]
+        assert len(root_history) == 1 and root_history[0]["change_source"] == "admin_edit"

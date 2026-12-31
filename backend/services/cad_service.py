@@ -17,7 +17,7 @@ from backend.storage.preview_cache import CachedPreview
 
 _slots = BoundedSemaphore(2)
 # 改动解析、排版或渲染语义时同步升级，禁止跨版本复用旧结果。
-PREVIEW_VERSION = 4
+PREVIEW_VERSION = 5
 
 
 def font_revision(fonts: dict) -> str:

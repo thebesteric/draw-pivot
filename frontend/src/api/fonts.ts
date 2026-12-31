@@ -67,6 +67,45 @@ export async function removeFont(font: CadFont, projectId?: string) {
   notifyFontChange()
 }
 
+export type FontBatchAction = 'confirm_license' | 'enable' | 'disable' | 'delete'
+
+/** 批量处理单条失败明细。 */
+export interface FontBatchFailure {
+  id: string
+  file_name: string | null
+  code: string
+  message: string
+}
+
+/** 批量字体操作的聚合结果，便于前端统一展示成功与失败明细。 */
+export interface FontBatchResult {
+  succeeded: CadFont[]
+  deleted_ids: string[]
+  failed: FontBatchFailure[]
+}
+
+/** 批量确认授权、启用、停用或删除所选字体，并在有变更时通知已打开的图纸复核版本。 */
+export async function batchFonts(
+  fontIds: string[],
+  action: FontBatchAction,
+  options: { licenseConfirmed?: boolean; alsoEnable?: boolean },
+  personal: boolean,
+  projectId?: string,
+): Promise<FontBatchResult> {
+  const result = (await api.post<FontBatchResult>(
+    endpoint(personal, projectId) + '/batch',
+    {
+      font_ids: fontIds,
+      action,
+      license_confirmed: options.licenseConfirmed ?? false,
+      also_enable: options.alsoEnable ?? true,
+    },
+    { timeout: 120000 },
+  )).data
+  if (result.succeeded.length || result.deleted_ids.length) notifyFontChange()
+  return result
+}
+
 export const fontChangeKey = 'draw-pivot:font-change'
 
 /** 只发送变更信号，其他页面按自己的授权重新查询，不在浏览器存储字体或项目数据。 */

@@ -1,6 +1,7 @@
 import axios from 'axios'
+import { clearAvatarCache } from './avatars'
 import { clearPreviewCache } from './previewCache'
-import type { Resource, User } from '../types/rbac'
+import type { ProfileChangeRequest, Resource, SelfProfileResult, User } from '../types/rbac'
 
 const options = { baseURL: '/api/v1', timeout: 10000 }
 export const api = axios.create(options)
@@ -42,9 +43,10 @@ interface Tokens {
   refresh_token: string
 }
 
-/** 当前会话可公开展示的用户资料。 */
+/** 当前会话可公开展示的用户资料与个人资料申请状态。 */
 export interface Profile extends User {
   resources: Resource[]
+  latest_profile_request: ProfileChangeRequest | null
 }
 
 /** 记录业务请求所属的登录会话，防止切换账号后重放旧请求。 */
@@ -62,6 +64,7 @@ function saveTokens(tokens: Tokens) {
 /** 清除本地凭据，使此前正在处理的刷新结果作废。 */
 function clearTokens() {
   clearPreviewCache()
+  clearAvatarCache()
   sessionVersion += 1
   accessToken = undefined
   refreshing = undefined
@@ -80,6 +83,19 @@ export async function signIn(username: string, password: string): Promise<Profil
 export async function changePassword(currentPassword: string, newPassword: string) {
   await api.put('/auth/password', { current_password: currentPassword, new_password: newPassword })
   clearTokens()
+}
+
+/** 提交本人姓名和手机号修改，普通用户进入审核，管理员直接生效。 */
+export async function updateMyProfile(displayName: string | null, phone: string | null): Promise<SelfProfileResult> {
+  return (await api.put<SelfProfileResult>('/auth/me/profile', {
+    display_name: displayName,
+    phone,
+  })).data
+}
+
+/** 撤回当前账号尚未审核的个人资料修改申请。 */
+export async function withdrawMyProfileRequest() {
+  await api.delete('/auth/me/profile-request')
 }
 
 /** 使用最新的刷新凭据撤销会话，即使访问令牌已过期也能退出。 */

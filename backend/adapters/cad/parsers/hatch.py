@@ -1,10 +1,13 @@
 import math
+from collections import defaultdict
+from collections.abc import Iterator
 
 from ezdxf.entities import Hatch
-from ezdxf.path import from_hatch_boundary_path, to_multi_path
-from ezdxf.render.hatching import HatchingError, hatch_boundary_paths, hatch_paths, pattern_baselines
+from ezdxf.math import Matrix44, Vec2
+from ezdxf.path import Path, bbox, from_hatch_boundary_path, to_multi_path
+from ezdxf.render.hatching import HatchBaseLine, HatchingError, hatch_boundary_paths, intersect_path, pattern_baselines
 
-from backend.domain.cad import Bounds, Geometry, LinearGradient
+from backend.domain.cad import Geometry, LinearGradient
 
 from .base import ParseContext
 from .curve import path_geometry
@@ -27,7 +30,8 @@ class HatchParser:
                     loops.append(loop)
         if not loops:
             raise ValueError("Hatch has no usable boundary.")
-        geometry = path_geometry(to_multi_path(loops), ctx)
+        boundary_path = to_multi_path(loops)
+        geometry = path_geometry(boundary_path, ctx)
         # 退化到水平或竖直直线的边界无法形成填充面，保留路径和实例编号供定位。
         if any(lo == hi for lo, hi in zip(geometry.bounds.min, geometry.bounds.max, strict=True)):
             geometry.pattern_lines = []
@@ -35,7 +39,7 @@ class HatchParser:
             return geometry
         if obj.dxf.solid_fill:
             if obj.gradient and obj.gradient.kind:
-                geometry.gradient = self._gradient(obj, geometry.bounds)
+                geometry.gradient = self._gradient(obj, boundary_path)
                 if not geometry.gradient:
                     ctx.diagnostics.approximate("GRADIENT_AS_SOLID")
             return geometry
@@ -51,29 +55,58 @@ class HatchParser:
         return geometry
 
     @staticmethod
-    def _gradient(obj: Hatch, bounds: Bounds) -> LinearGradient | None:
-        """将双颜色线性渐变方向转换到世界坐标，把边界投影到渐变轴上。"""
+    def _gradient(obj: Hatch, boundary: Path) -> LinearGradient | None:
+        """按原始填充的局部坐标计算等色线，投影真实边界得到双色渐变的起止点。"""
         g = obj.gradient
         if g.name != "LINEAR" or g.one_color or g.centered or g.number_of_colors != 2:
             return None
         angle = math.radians(g.rotation)
-        direction = obj.ocs().to_wcs((math.cos(angle), math.sin(angle), 0))
-        norm = math.hypot(direction.x, direction.y)
-        if not math.isfinite(norm) or norm < 1e-12:
+        # ezdxf 已变换块内边界，但保留局部渐变角。直接父参照的矩阵已包含外层变换。
+        block = obj.source_block_reference
+        original = obj.origin_of_copy if block is not None else obj
+        ocs = (original or obj).ocs()
+        direction = ocs.to_wcs((math.cos(angle), math.sin(angle), 0))
+        stripe = ocs.to_wcs((-math.sin(angle), math.cos(angle), 0))
+        if block is not None:
+            matrix = block.matrix44()
+            direction = matrix.transform_direction(direction)
+            stripe = matrix.transform_direction(stripe)
+        # 非等比缩放后渐变轴仍垂直于等色线。镜像只改变轴向，不交换原始色标。
+        normal = Vec2(stripe.y, -stripe.x)
+        sign = normal.dot(Vec2(direction))
+        if not math.isfinite(sign) or abs(sign) < 1e-12:
             return None
-        ux, uy = direction.x / norm, direction.y / norm
-        x, y = bounds.min
-        width, height = bounds.max[0] - x, bounds.max[1] - y
-        radius = (abs(ux) * width + abs(uy) * height) / 2
-        if not radius:
+        axis = normal.normalize(1 if sign > 0 else -1)
+        # 先旋转到轴坐标系再求极值，避免斜向填充外接矩形的空角拉长色带。
+        box = bbox([boundary.transform(Matrix44.z_rotate(-axis.angle))], fast=False)
+        if box.extmax.x <= box.extmin.x:
             return None
-        cx, cy = x + width / 2, y + height / 2
+        offset = axis.orthogonal() * box.center.y
         return LinearGradient(
-            start=(cx - ux * radius, cy - uy * radius),
-            end=(cx + ux * radius, cy + uy * radius),
+            start=tuple(offset + axis * box.extmin.x),
+            end=tuple(offset + axis * box.extmax.x),
             first=g.color1.to_hex(),
             last=g.color2.to_hex(),
         )
+
+    @staticmethod
+    def _segments(base: HatchBaseLine, loops: list[Path], limit: int) -> Iterator[tuple[Vec2, Vec2]]:
+        """沿每条图案线按投影距离配对交点，按奇偶规则裁去孔洞并保持虚线相位。"""
+        groups: dict[float, list[Vec2]] = defaultdict(list)
+        count = 0
+        for loop in loops:
+            for hit, distance in intersect_path(base, loop):
+                # 同一基线序号产生完全相同的距离。提前限制交点总量，避免密集图案耗尽内存。
+                count += 1
+                if count > 4 * limit:
+                    raise HatchingError("Hatch intersection budget exceeded.")
+                groups[distance].append(hit.p0)
+        for distance, points in groups.items():
+            # 近竖线的横坐标存在浮点抖动，按 (x, y) 排序会把孔洞两端错误连在一起。
+            points.sort(key=base.direction.dot)
+            renderer = base.pattern_renderer(distance)
+            for index in range(1, len(points), 2):
+                yield from renderer.render(points[index - 1], points[index])
 
     @staticmethod
     def _pattern(obj: Hatch, limit: int) -> list[tuple[float, float, float, float]]:
@@ -83,14 +116,13 @@ class HatchParser:
         z = obj.dxf.elevation.z
         result = []
         for base in pattern_baselines(obj, jiggle_origin=False):
-            for line in hatch_paths(base, loops):
-                for start, end in base.pattern_renderer(line.distance).render(line.start, line.end):
-                    if len(result) >= limit:
-                        return []
-                    a = ocs.to_wcs((start.x, start.y, z))
-                    b = ocs.to_wcs((end.x, end.y, z))
-                    coords = (a.x, a.y, b.x, b.y)
-                    if not all(map(math.isfinite, coords)):
-                        return []
-                    result.append(coords)
+            for start, end in HatchParser._segments(base, loops, limit):
+                if len(result) >= limit:
+                    return []
+                a = ocs.to_wcs((start.x, start.y, z))
+                b = ocs.to_wcs((end.x, end.y, z))
+                coords = (a.x, a.y, b.x, b.y)
+                if not all(map(math.isfinite, coords)):
+                    return []
+                result.append(coords)
         return result

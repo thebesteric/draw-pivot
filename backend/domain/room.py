@@ -19,21 +19,40 @@ class Calibration(BaseModel):
     length_mm: float = Field(gt=0, le=1e10, allow_inf_nan=False, description="设计师确认的直线实际长度，单位毫米")
 
 
-class RoomScope(BaseModel):
-    """冻结单次分析的主图版本、选区和单位依据。"""
+class RoomBasis(BaseModel):
+    """框选和点选共用主图版本与单位依据。"""
 
     sha256: str = Field(pattern="^[0-9a-f]{64}$", description="对应主图版本的原件摘要")
-    selection: Bounds = Field(description="源坐标选区，必须有正宽度和高度")
     unit: Unit | None = Field(default=None, description="设计师选用的源图单位，未确定时只允许分析")
     calibration: Calibration | None = Field(default=None, description="采用自定义比例时的标定依据")
 
     @model_validator(mode="after")
-    def validate_scope(self):
-        """拒绝退化、非有限选区及与单位不一致的标定信息。"""
-        if not all(-1e12 <= a < b <= 1e12 for a, b in zip(self.selection.min, self.selection.max)):
-            raise ValueError("Invalid room selection.")
+    def validate_basis(self):
+        """自定义比例仅接受原图直线和设计师确认的实际长度。"""
         if (self.unit == "custom") != (self.calibration is not None):
             raise ValueError("Calibration must match the chosen unit.")
+        return self
+
+
+class RoomPoint(RoomBasis, extra="forbid"):
+    """提交室内点，不允许客户端替换搜索范围或限制。"""
+
+    point: Point = Field(description="主图世界坐标中的室内点击点，纵轴向上")
+
+
+class RoomScope(RoomBasis):
+    """冻结单次分析的主图版本、选区和单位依据。"""
+
+    selection: Bounds = Field(description="源坐标选区，必须有正宽度和高度")
+    seed: Point | None = Field(default=None, description="点选识别的原始室内坐标，框选及历史快照为空")
+
+    @model_validator(mode="after")
+    def validate_scope(self):
+        """拒绝退化选区及落在范围之外的点击位置。"""
+        if not all(-1e12 <= a < b <= 1e12 for a, b in zip(self.selection.min, self.selection.max)):
+            raise ValueError("Invalid room selection.")
+        if self.seed and not all(a < p < b for a, p, b in zip(self.selection.min, self.seed, self.selection.max, strict=True)):
+            raise ValueError("The room point must lie inside the selection.")
         return self
 
 

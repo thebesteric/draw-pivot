@@ -48,15 +48,55 @@ class BaseEntity(Base):
 
 
 class User(BaseEntity):
-    """保存工作台账号、密码哈希、启用状态和独立的管理身份。"""
+    """保存工作台账号、公开资料、头像标识、密码哈希、启用状态和独立的管理身份。"""
 
     __tablename__ = "s_users"
     __table_args__: ClassVar = {"comment": "工作台用户账号"}
 
     username: Mapped[str] = mapped_column(String(64), unique=True, comment="唯一登录用户名")
+    display_name: Mapped[str | None] = mapped_column(String(64), comment="用户真实姓名，可选")
+    phone: Mapped[str | None] = mapped_column(String(32), comment="中国大陆 11 位联系手机号，可选")
+    avatar_key: Mapped[str | None] = mapped_column(String(128), comment="用户头像存储文件名，为空时显示默认首字徽章")
     password_hash: Mapped[str] = mapped_column(String(256), comment="加盐后的密码哈希值")
     is_active: Mapped[bool] = mapped_column(default=True, comment="账号是否允许登录")
     is_admin: Mapped[bool] = mapped_column(default=False, server_default="false", comment="是否有管理后台访问权限")
+
+
+class ProfileChangeRequest(BaseEntity):
+    """记录用户姓名与手机号变更申请、变更前后快照及管理员审核或直改记录。"""
+
+    __tablename__ = "s_profile_change_requests"
+    __table_args__: ClassVar = (
+        Index(
+            "uq_profile_change_pending_user",
+            "user_id",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+        ),
+        Index("ix_profile_change_status_created", "status", "created_at"),
+        {"comment": "用户姓名与手机号变更历史及审核申请"},
+    )
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), index=True, comment="变更资料所属用户编号")
+    change_source: Mapped[str] = mapped_column(
+        String(16),
+        default="self_request",
+        server_default="self_request",
+        comment="变更来源：self_request 用户申请、admin_edit 管理员直接修改",
+    )
+    previous_display_name: Mapped[str | None] = mapped_column(String(64), comment="变更前的用户姓名快照，未填写时为空")
+    previous_phone: Mapped[str | None] = mapped_column(String(32), comment="变更前的手机号快照，未填写时为空")
+    requested_display_name: Mapped[str | None] = mapped_column(String(64), comment="变更后的用户姓名，空值表示清空")
+    requested_phone: Mapped[str | None] = mapped_column(String(32), comment="变更后的 11 位手机号，空值表示清空")
+    status: Mapped[str] = mapped_column(
+        String(16),
+        default="pending",
+        server_default="pending",
+        comment="审核状态：pending 待审核、approved 已通过、rejected 已驳回、cancelled 已取消",
+    )
+    reviewed_by: Mapped[UUID | None] = mapped_column(ForeignKey("s_users.id"), comment="执行审核或直接修改的管理员用户编号")
+    reviewed_at: Mapped[datetime | None] = mapped_column(comment="审核或生效时间，待审核时为空")
+    review_note: Mapped[str | None] = mapped_column(String(256), comment="审核备注、驳回原因或变更说明，可选")
 
 
 class Role(BaseEntity):

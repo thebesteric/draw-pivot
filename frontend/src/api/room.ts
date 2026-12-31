@@ -11,6 +11,7 @@ export interface Calibration {
 export interface RoomScope {
   sha256: string
   selection: Bounds
+  seed?: Point | null
   unit: string | null
   calibration: Calibration | null
 }
@@ -109,6 +110,10 @@ export function roomApi(projectId: string, fileId: string, signal: AbortSignal) 
     /** 重新分析只生成新候选。 */
     async recognize(scope: RoomScope) {
       return (await api.post<RoomResult>(rooms + '/recognize', scope, { signal })).data
+    },
+    /** 发送源图点击点和比例依据，搜索范围与候选均由服务端确定。 */
+    async recognizePoint(request: Omit<RoomScope, 'selection' | 'seed'> & { point: Point }) {
+      return (await api.post<RoomResult>(rooms + '/recognize-point', request, { signal })).data
     },
     /** 新增不传房间编号，更新必须指定目标和读取时的版本。 */
     async confirm(scope: RoomScope, shape: RoomShape, room: RoomDetail | undefined, group: DrawingGroup | undefined,

@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from itertools import pairwise
 from uuid import UUID, uuid4
 
 import pytest
@@ -24,7 +25,7 @@ def sample():
     """5 米乘 4 米矩形，底边有 900 毫米缺口。"""
     scope = RoomScope(sha256="a" * 64, unit="mm", selection=Bounds(min=(-10, -10), max=(5010, 4010)))
     points = [(1900, 0), (5000, 0), (5000, 4000), (0, 4000), (0, 0), (1000, 0)]
-    walls = [Wall(start=a, end=b, source=f"A/{i}") for i, (a, b) in enumerate(zip(points, points[1:]))]
+    walls = [Wall(start=a, end=b, source=f"A/{i}") for i, (a, b) in enumerate(pairwise(points))]
     return scope, Evidence(walls=walls, labels=[("书房", (2000, 3000), "T")])
 
 
@@ -88,12 +89,25 @@ async def check_room(monkeypatch):
         url = await upload()
         assert (await other.get(url)).status_code == 404
         scope = {"sha256": hashlib.sha256(content).hexdigest(), "unit": "mm", "selection": {"min": [0, 0], "max": [6000, 4200]}}
+        # 点选走相同的权限、主图和摘要检查，搜索范围不能由客户端控制。
+        point_url = url + "/recognize-point"
+        point = {"sha256": scope["sha256"], "unit": "mm", "point": [2200, 1700]}
+        assert (await other.post(point_url, json=point)).status_code == 404
+        assert (await owner.post(point_url, json={**point, "sha256": "a" * 64})).status_code == 409
+        assert (await owner.post(point_url, json={**point, "selection": scope["selection"]})).status_code == 422
+        response = await owner.post(point_url, json=point)
+        assert response.status_code == 200, response.text[:300]
+        candidate = response.json()["data"]
+        assert candidate["scope"]["seed"] == point["point"] and candidate["area_mm2"] == pytest.approx(22230000)
+        assert candidate["opening_sources"] == [["37"]] and candidate["name_source"] == "4C"
+        assert (await owner.post(point_url, json=point)).json()["data"] == candidate
+        assert not (await owner.get(url)).json()["data"]["rooms"]
         result = await owner.post(url + "/recognize", json=scope)
         assert result.status_code == 200, result.text[:300]
         data = result.json()["data"]
         assert data["area_mm2"] == pytest.approx(22230000)
         assert data["shape"]["name"] == "餐厅 01" and data["name_source"] == "4C"
-        door, = data["shape"]["openings"]
+        (door,) = data["shape"]["openings"]
         assert door["kind"] == "door" and (door["end"] - door["start"]) * 5700 == pytest.approx(900)
         assert data["opening_sources"] == [["37"]]
         assert not (await owner.get(url)).json()["data"]["rooms"]
@@ -162,6 +176,7 @@ async def check_room(monkeypatch):
         assert (await owner.delete(url + "/" + another["id"], params={"expected_version": 1})).status_code == 200
         assert (await owner.delete(group_url, params={"expected_version": 2})).status_code == 200
         latest = await upload()
+        assert (await owner.post(point_url, json=point)).status_code == 409
         assert not (await owner.get(latest)).json()["data"]["rooms"]
         stale_group = await owner.post(latest, json={**second, "group_id": group["id"], "group_version": group["version"]})
         assert stale_group.status_code == 404 and stale_group.json()["data"]["code"] == "SCOPE_NOT_FOUND"
@@ -200,26 +215,35 @@ async def check_upgrade():
             await conn.execute(text(f"SET LOCAL search_path TO {schema}"))
             await conn.execute(text("CREATE TABLE b_projects (id uuid primary key)"))
             await conn.execute(text("CREATE TABLE b_project_files (project_id uuid, id uuid, primary key (project_id,id))"))
-            await conn.execute(text("""
+            await conn.execute(
+                text("""
                 CREATE TABLE b_project_rooms (
                     id uuid primary key, project_id uuid, file_id uuid, version integer, snapshot jsonb,
                     created_by varchar(64), updated_by varchar(64), created_at timestamptz, updated_at timestamptz,
                     UNIQUE(project_id, file_id))
-            """))
+            """)
+            )
             pid, fid, rid = uuid7(), uuid7(), uuid7()
             await conn.execute(text("INSERT INTO b_projects VALUES (:p)"), {"p": pid})
             await conn.execute(text("INSERT INTO b_project_files VALUES (:p,:f)"), {"p": pid, "f": fid})
-            await conn.execute(text("""
+            await conn.execute(
+                text("""
                 INSERT INTO b_project_rooms (id, project_id, file_id, version, snapshot, updated_by)
                 VALUES (:r,:p,:f,7,cast(:snapshot as jsonb),'owner')
-            """), {"p": pid, "f": fid, "r": rid, "snapshot": '{"scope":{"unit":"mm"},"to_mm":[1,0,0],"to_source":[1,0,0]}'})
+            """),
+                {"p": pid, "f": fid, "r": rid, "snapshot": '{"scope":{"unit":"mm"},"to_mm":[1,0,0],"to_source":[1,0,0]}'},
+            )
             before = await conn.scalar(text("SELECT snapshot FROM b_project_rooms"))
             await conn.run_sync(sync_room_scopes)
             await conn.run_sync(sync_room_scopes)
-            row = (await conn.execute(text("""
+            row = (
+                await conn.execute(
+                    text("""
                 SELECT r.id, r.version, r.updated_by, r.snapshot, g.basis, g.id AS group_id
                 FROM b_project_rooms r JOIN b_drawing_scopes g ON r.scope_id=g.id
-            """))).one()
+            """)
+                )
+            ).one()
             assert row.id == rid and row.version == 7 and row.snapshot == before and row.updated_by == "owner"
             assert row.basis["unit"] == "mm" and row.group_id.version == 7
             assert not await conn.run_sync(lambda c: inspect(c).get_unique_constraints("b_project_rooms"))

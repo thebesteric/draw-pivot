@@ -1,18 +1,22 @@
-"""系统用户、角色和资源授权接口。"""
+"""系统用户、角色、资源授权与资料审核接口。"""
 
 from http import HTTPStatus
 from typing import Annotated
 
 from agile.web import R
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import UUID7
 
-from backend.api.v1.auth import CurrentUser
-from backend.schemas.auth import Profile
+from backend.api.responses import DATETIME_FORMAT
+from backend.api.v1.auth import Auth, CurrentUser
+from backend.core.config import Settings, get_settings
+from backend.schemas.auth import Profile, ProfileChangeRequestInfo
 from backend.schemas.rbac import (
     AdminUpdate,
     Directory,
     PasswordReset,
+    ProfileReviewDecision,
     ResourceCreate,
     ResourceInfo,
     RoleCreate,
@@ -20,31 +24,101 @@ from backend.schemas.rbac import (
     RoleInfo,
     UserCreate,
     UserGrants,
+    UserProfileUpdate,
+    UserSummary,
 )
+from backend.services.errors import UploadTooLarge
 from backend.services.rbac_service import RbacService
 from backend.storage.database import Database
 
 router = APIRouter(tags=["rbac"])
 
 
-def rbac_service(db: Database, user: CurrentUser) -> RbacService:
-    """使用请求会话和已认证的用户身份创建授权服务。"""
-    return RbacService(db, user)
+def rbac_service(
+    db: Database, user: CurrentUser, settings: Annotated[Settings, Depends(get_settings)]
+) -> RbacService:
+    """使用请求会话、配置和已认证的用户身份创建授权服务。"""
+    return RbacService(db, user, settings)
 
 
 Rbac = Annotated[RbacService, Depends(rbac_service)]
 
 
 @router.get("/users")
-async def list_users(service: Rbac) -> R[Directory[Profile]]:
-    """列出用户编号、用户名和管理员身份。"""
-    return R[Directory[Profile]].success(data=Directory[Profile](await service.list_users()))
+async def list_users(service: Rbac) -> R[Directory[UserSummary]]:
+    """列出用户资料、头像标识、管理身份、关联角色和待审状态。"""
+    return R[Directory[UserSummary]].success(data=Directory[UserSummary](await service.list_users()))
 
 
 @router.post("/users", status_code=201)
 async def create_user(data: UserCreate, service: Rbac) -> R[Profile]:
-    """创建无管理权限和业务授权的普通账号。"""
+    """创建无管理权限和业务授权的普通账号，可附带可选姓名和手机号。"""
     return R[Profile].success(code=201, http_status=HTTPStatus.CREATED, data=await service.create_user(data))
+
+
+@router.put("/users/{user_id}/profile")
+async def update_user_profile(user_id: UUID7, data: UserProfileUpdate, service: Rbac) -> R[Profile]:
+    """管理员直接编辑目标用户的真实姓名与手机号。"""
+    return R[Profile].success(data=await service.update_user_profile(user_id, data))
+
+
+@router.put("/users/{user_id}/avatar")
+async def upload_user_avatar(user_id: UUID7, file: UploadFile, service: Rbac) -> R[Profile]:
+    """管理员为目标用户上传或替换头像。"""
+    max_bytes = service.settings.avatar_max_mb * 1024 * 1024
+    if file.size is not None and file.size > max_bytes:
+        raise UploadTooLarge("AVATAR_TOO_LARGE", "Avatar exceeds the size limit.")
+    return R[Profile].success(data=await service.update_user_avatar(user_id, file.filename or "", file.file))
+
+
+@router.delete("/users/{user_id}/avatar")
+async def delete_user_avatar(user_id: UUID7, service: Rbac) -> R[Profile]:
+    """管理员清除目标用户的自定义头像。"""
+    return R[Profile].success(data=await service.delete_user_avatar(user_id))
+
+
+@router.get("/users/{user_id}/avatar")
+async def get_user_avatar(user_id: UUID7, _: CurrentUser, auth: Auth) -> FileResponse:
+    """经登录鉴权读取指定用户的头像文件，禁止浏览器嗅探内容类型。"""
+    path, media_type = await auth.read_avatar(user_id)
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+        },
+    )
+
+
+@router.get("/users/{user_id}/profile-history")
+async def list_user_profile_history(user_id: UUID7, service: Rbac) -> R[Directory[ProfileChangeRequestInfo]]:
+    """按用户维度查询姓名与手机号的历史变更记录与待审核申请。"""
+    return R[Directory[ProfileChangeRequestInfo]].success(
+        data=Directory[ProfileChangeRequestInfo](await service.list_user_profile_history(user_id)),
+        datetime_format=DATETIME_FORMAT,
+    )
+
+
+@router.get("/profile-requests")
+async def list_profile_requests(service: Rbac) -> R[Directory[ProfileChangeRequestInfo]]:
+    """列出全部用户姓名与手机号修改审核申请，待审核排在最前。"""
+    return R[Directory[ProfileChangeRequestInfo]].success(
+        data=Directory[ProfileChangeRequestInfo](await service.list_profile_requests()),
+        datetime_format=DATETIME_FORMAT,
+    )
+
+
+@router.put("/profile-requests/{request_id}/review")
+async def review_profile_request(
+    request_id: UUID7, data: ProfileReviewDecision, service: Rbac
+) -> R[ProfileChangeRequestInfo]:
+    """管理员审核通过或驳回用户的姓名与手机号修改申请。"""
+    return R[ProfileChangeRequestInfo].success(
+        data=await service.review_profile_request(request_id, data),
+        datetime_format=DATETIME_FORMAT,
+    )
 
 
 @router.put("/users/{user_id}/admin")

@@ -63,6 +63,7 @@ function applyFonts(messages: string[]) {
 
 const { original, weights, linetypes, definitions: showDefinitions, definitionCount: definitions, visible, displayVars } = display
 const { svg, picking, selected, selection, view, full, area, fit, zoom, begin, move, end } = useCadViewport(data, visible)
+const pointPicking = ref(false)
 const { dashVars, ratio, visibleBox } = useCadDashes(data, svg, view)
 const viewport = { view: visibleBox, ratio, linetypes }
 const pen = computed(() => selected.value && data.value?.styles[selected.value.style_id])
@@ -269,7 +270,8 @@ function restoreDiagnostic() {
 /** 优先退出临时定位，避免同时退出大图。 */
 function escapePanel() {
   if (panel.value === 'room') {
-    if (picking.value) picking.value = false
+    if (pointPicking.value) pointPicking.value = false
+    else if (picking.value) picking.value = false
     else room.value?.close()
     return
   }
@@ -294,9 +296,30 @@ function toggle(name: 'report' | 'find' | 'layers' | 'room') {
 
 /** 框选过程中暂时收起房间面板，完成后继续使用同一个草稿。 */
 function pickRoom() {
+  pointPicking.value = false
   if (panel.value !== 'room') panel.value = undefined
   picking.value = !picking.value
 }
+
+/** 点选时保留原选区，允许继续平移和缩放；焦点留在底图以支持 Esc 取消。 */
+function startPoint() {
+  picking.value = false
+  pointPicking.value = true
+  svg.value?.focus({ preventScroll: true })
+}
+
+/** 只有一次完整单击才切回编辑器，触摸取消和拖动保持待点选状态。 */
+function finishGesture(event: PointerEvent) {
+  const seed = end(event, pointPicking.value)
+  if (!seed) return
+  pointPicking.value = false
+  room.value?.recognizePoint(seed)
+}
+
+// 主动重载或切换面板后不能把上次的点击模式带到新底图。
+watch([panel, data], ([name, drawing]) => {
+  if (name !== 'room' || !drawing) pointPicking.value = false
+})
 </script>
 
 <template>
@@ -327,9 +350,9 @@ function pickRoom() {
     </div>
     <div class="canvas" :class="{ 'cad-original': original, 'cad-weights': weights }">
       <span v-if="fontStatus" class="font-sync" role="status">{{ fontStatus }}</span>
-      <svg v-if="view && (full || focus)" ref="svg" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking }"
+      <svg v-if="view && (full || focus)" ref="svg" tabindex="-1" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking: picking || pointPicking }"
         @wheel.prevent="zoom($event.deltaY < 0 ? 0.84 : 1 / 0.84, $event)"
-        @pointerdown="begin" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end">
+        @pointerdown="begin" @pointermove="move" @pointerup="finishGesture" @pointercancel="end" @lostpointercapture="end">
         <!-- 只绑定数值路径和转义后的纯文本。图元沿用源坐标，文字单独恢复朝向。 -->
         <g transform="scale(1 -1)" :class="{ dense: full && data.entities.length > 10000 && view[2] > (full.max[0] - full.min[0]) / 3 }">
           <!-- 切换原件会重建组件，单份底图只挂载一次，平移与框选无需比对数万个节点。 -->
@@ -338,12 +361,16 @@ function pickRoom() {
             <use v-if="selected" :href="'#cad-' + selected.id" class="picked" />
           </g>
           <path v-if="rangeOutline" class="diagnostic-range" vector-effect="non-scaling-stroke" :d="rangeOutline" />
-          <rect v-if="area" class="selection" vector-effect="non-scaling-stroke" :x="area.min[0]" :y="area.min[1]"
+          <rect v-if="area && !pointPicking" class="selection" vector-effect="non-scaling-stroke" :x="area.min[0]" :y="area.min[1]"
             :width="area.max[0] - area.min[0]" :height="area.max[1] - area.min[1]" />
         </g>
       </svg>
       <p v-else>模型空间没有可预览图元，请查看诊断报告。</p>
       <div v-if="!visible.length && full && !panel" class="hint">没有可见图元，请在图层中恢复显示</div>
+      <div v-else-if="pointPicking" class="hint point-hint" role="status">
+        点击房间内部，避开墙线和门窗
+        <button @click="pointPicking = false">取消点选</button>
+      </div>
       <div v-else-if="picking" class="hint">拖动框选范围，边界自动吸附</div>
       <div v-else-if="!unit && !panel" class="hint">单位待确认 · 请在下方选择源图单位</div>
       <button v-if="focus" class="restore" @click="restoreDiagnostic">
@@ -351,7 +378,7 @@ function pickRoom() {
       </button>
       <RoomManager v-if="panel === 'room' && view && report.source_sha256" ref="room"
         :project-id="projectId" :file-id="fileId" :sha256="report.source_sha256" :writable="writable"
-        :selection="selection" :unit="unit" :calibration="reference" :view="view" :ratio="ratio" :picking="picking"
+        :selection="selection" :unit="unit" :calibration="reference" :view="view" :ratio="ratio" :picking="picking || pointPicking" @point="startPoint"
         @close="panel = undefined; picking = false" @select="pickRoom" @restore="restoreRoom" @basis="applyBasis" @fit="fit" />
       <aside v-else-if="panel && panel !== 'room'" v-show="!focus" :class="{ report: panel === 'report' }">
         <header>{{ panel === 'report' ? '图纸诊断报告' : panel === 'layers' ? '图层与样式' : '定位图元' }}
@@ -478,6 +505,8 @@ svg:not(.picking) :deep([data-entity]:hover) { color: #bb4216; cursor: pointer; 
 .cad form input { width: 85px; }
 .readout .field-control { --field-inset: 8px; height: 28px; flex-shrink: 0; }
 .hint { position: absolute; top: 10px; padding: 5px 10px; background: #2b2926f2; border-radius: 5px; color: #ffead1; pointer-events: none; }
+.point-hint { display: flex; align-items: center; gap: 12px; max-width: calc(100% - 20px); }
+.point-hint button { color: white; text-decoration: underline; white-space: nowrap; pointer-events: auto; padding: 5px; }
 aside {
   position: absolute; top: 8px; right: 8px; max-height: calc(100% - 16px); width: min(320px, 96%); box-sizing: border-box;
   background: var(--surface); color: var(--ink); border-radius: 5px; overflow: auto; padding: 10px 14px; overflow-wrap: anywhere;
