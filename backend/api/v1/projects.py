@@ -14,8 +14,8 @@ from backend.schemas.project import (
     ProjectCreate,
     ProjectDetail,
     ProjectEventView,
+    ProjectPage,
     ProjectQuery,
-    ProjectSummary,
     ProjectUpdate,
 )
 from backend.services.project_service import ProjectService
@@ -47,9 +47,9 @@ async def create_project(data: ProjectCreate, service: Projects) -> R[ProjectDet
 
 
 @router.get("")
-async def list_projects(query: Annotated[ProjectQuery, Query()], service: Projects) -> R[Page[ProjectSummary]]:
-    """按名称和完成标记筛选当前用户可访问的项目，分页返回结果。"""
-    return R[Page[ProjectSummary]].success(data=await service.list_projects(query), datetime_format=DATETIME_FORMAT)
+async def list_projects(query: Annotated[ProjectQuery, Query()], service: Projects) -> R[ProjectPage]:
+    """返回当前用户可见的项目分页、筛选统计和待办入口。"""
+    return R[ProjectPage].success(data=await service.list_projects(query), datetime_format=DATETIME_FORMAT)
 
 
 @router.get("/{project_id}")

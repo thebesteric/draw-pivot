@@ -42,7 +42,14 @@ def test_schema_registry():
     """核对已注册的 ORM 表及关键关系约束。"""
     assert set(Base.metadata.tables) == {
         "s_users",
+        "s_roles",
+        "s_resources",
+        "r_user_roles",
+        "r_role_resources",
+        "r_user_resources",
         "s_sessions",
+        "s_cad_fonts",
+        "r_cad_font_scopes",
         "b_projects",
         "r_project_members",
         "l_project_events",
@@ -57,6 +64,8 @@ def test_schema_registry():
         "b_artifacts",
     }
     assert {m.local_table for m in Base.registry.mappers} == set(Base.metadata.tables.values())
+    assert not {"parent_id", "order_index"}.intersection(Base.metadata.tables["s_resources"].c.keys())
+    assert User.__table__.c.is_admin.default.arg is False
 
 
 def test_project_audit_and_business_fields():
@@ -130,6 +139,10 @@ def check_database_comments(connection):
 
 
 BUSINESS_KEYS = {
+    "s_resources": ["resource_type", "resource_value"],
+    "r_user_roles": ["user_id", "role_id"],
+    "r_user_resources": ["user_id", "resource_id"],
+    "r_role_resources": ["role_id", "resource_id"],
     "s_sessions": ["token_hash"],
     "r_project_members": ["project_id", "user_id"],
     "r_message_files": ["message_id", "file_id"],
@@ -151,8 +164,29 @@ async def check_columns():
         async with engine.connect() as conn:
             # 全部 DDL 放进临时事务，退出时回滚。
             await conn.run_sync(exercise_sync)
+            await conn.run_sync(exercise_resource_upgrade)
     finally:
         await engine.dispose()
+
+
+def exercise_resource_upgrade(conn):
+    """在回滚事务中模拟旧版资源列，核对升级保留资源、其他扩展列和修订关系。"""
+    conn.exec_driver_sql(
+        "ALTER TABLE s_resources ADD COLUMN parent_id UUID REFERENCES s_resources(id), "
+        "ADD COLUMN order_index INTEGER NOT NULL DEFAULT 0, ADD COLUMN legacy_extra TEXT"
+    )
+    key = uuid7()
+    conn.exec_driver_sql(
+        "INSERT INTO s_resources(id, resource_name, resource_type, resource_value, legacy_extra) "
+        "VALUES ($1, $2, 'menu', $3, 'kept')",
+        (key, str(key), str(key)),
+    )
+    sync._create_tables(conn)
+    sync._create_tables(conn)
+    columns = {col["name"] for col in inspect(conn).get_columns("s_resources")}
+    assert not {"parent_id", "order_index"}.intersection(columns)
+    assert conn.exec_driver_sql("SELECT legacy_extra FROM s_resources WHERE id=$1", (key,)).scalar() == "kept"
+    assert "parent_id" in {col["name"] for col in inspect(conn).get_columns("b_revisions")}
 
 
 def exercise_sync(conn):

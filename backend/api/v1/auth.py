@@ -7,7 +7,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from backend.api.responses import DATETIME_FORMAT
 from backend.core.config import Settings, get_settings
-from backend.schemas.auth import Credentials, LoginResponse, Profile, TokenResponse
+from backend.schemas.auth import Credentials, CurrentProfile, LoginResponse, PasswordChange, Profile, TokenResponse
 from backend.services.auth_service import AuthService
 from backend.services.errors import Unauthorized
 from backend.storage.database import Database
@@ -65,9 +65,17 @@ async def refresh(response: Response, auth: Auth, token: BearerToken) -> R[Token
 
 
 @router.get("/me")
-async def me(user: CurrentUser) -> R[Profile]:
-    """返回当前登录用户的公开资料。"""
-    return R[Profile].success(data=user)
+async def me(user: CurrentUser, auth: Auth) -> R[CurrentProfile]:
+    """返回当前登录用户的公开资料与最新资源。"""
+    return R[CurrentProfile].success(data=await auth.profile(user))
+
+
+@router.put("/password")
+async def change_password(data: PasswordChange, user: CurrentUser, auth: Auth) -> R[None]:
+    """修改当前账号密码，成功后所有设备均需重新登录。"""
+    await auth.change_password(user, data)
+    logger.info("已修改密码并撤销会话 user_id=%s", user.id)
+    return R[None].success()
 
 
 @router.post("/logout")

@@ -3,7 +3,7 @@ from uuid import UUID
 from sqlalchemy import and_, exists, func, or_, select
 
 from backend.repositories.base import Repository
-from backend.storage.schema import Job, Project, ProjectEvent, ProjectMember, Question
+from backend.storage.schema import Job, Project, ProjectEvent, ProjectFile, ProjectMember, Question
 
 
 class ProjectRepository(Repository):
@@ -38,24 +38,51 @@ class ProjectRepository(Repository):
         *,
         q: str,
         is_completed: bool | None,
+        stage: str | None,
         page: int,
         page_size: int,
     ):
-        """按最近活动时间分页检索项目，同时统计各项目的未解决问题数。"""
+        """复用项目可见范围，查询跨页分组、当前页和最近需要跟进的项目。"""
         pending = (
             select(func.count(Question.id))
             .where(Question.project_id == Project.id, Question.resolved_at.is_(None))
             .correlate(Project)
             .scalar_subquery()
         )
-        statement = self._visible(user_id).add_columns(pending.label("open_question_count"))
+        statement = self._visible(user_id)
         if q:
             # 把名称中的百分号和下划线当作普通字符，避免扩大匹配范围。
             statement = statement.where(Project.name.icontains(q, autoescape=True))
+        # 在分页之前分组，确保筛选数量只覆盖用户可见且符合名称搜索的项目。
+        counts = statement.with_only_columns(Project.stage, Project.is_completed, func.count().label("count")).group_by(
+            Project.stage, Project.is_completed
+        )
+        groups = (await self.db.execute(counts)).mappings().all()
+        has_main = exists().where(ProjectFile.project_id == Project.id, ProjectFile.category == "main_dwg")
+        statement = statement.add_columns(pending.label("open_question_count"), has_main.label("has_main_dwg"))
+        if stage is not None:
+            statement = statement.where(Project.stage == stage)
         if is_completed is not None:
             statement = statement.where(Project.is_completed == is_completed)
         statement = statement.order_by(Project.last_activity_at.desc(), Project.id.desc())
-        return await self.page(statement, page, page_size)
+        rows = (await self.db.execute(statement.offset((page - 1) * page_size).limit(page_size))).all()
+        # 只读成员可查看项目，但不应被分派该项目的操作提醒。
+        attention = statement.where(
+            Project.is_completed.is_(False),
+            or_(Project.owner_id == user_id, ProjectMember.role == "editor"),
+            or_(Project.stage.in_(("waiting_input", "reviewing")), pending > 0),
+        )
+        tasks = [] if is_completed else (await self.db.execute(attention.limit(2))).all()
+        return rows, groups, tasks
+
+    async def material_counts(self, project_id: UUID) -> dict[str, int]:
+        """汇总已授权项目的资料类别，避免只统计文件列表的第一页。"""
+        counts = (
+            select(ProjectFile.category, func.count())
+            .where(ProjectFile.project_id == project_id)
+            .group_by(ProjectFile.category)
+        )
+        return {category: count for category, count in await self.db.execute(counts)}
 
     async def open_questions(self, project_id: UUID):
         """按提出时间返回项目中尚未解决的问题。"""

@@ -19,24 +19,33 @@ from backend.core.config import get_settings
 from backend.services.errors import (
     Conflict,
     Forbidden,
+    InvalidMaterial,
     NotFound,
     ServiceError,
+    StorageUnavailable,
     Unauthorized,
+    UploadTooLarge,
 )
+from backend.services.font_service import initialize_fonts
+from backend.services.rbac_service import initialize_resources
 from backend.storage.database import create_engine
 from backend.storage.sync import init_db_schema
 
-logger = LogHelper.get_logger(title="[MAIN]")
+logger = LogHelper.get_logger(title="[APP]")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """启动时同步数据库结构并注册会话工厂，关闭时释放连接池。"""
-    engine = create_engine(get_settings())
+    """同步表结构及业务资源目录，启动过程不创建账号或角色。"""
+    settings = get_settings()
+    engine = create_engine(settings)
     try:
         logger.info("开始检查数据库及表结构")
         await init_db_schema(engine)
         app.state.sessions = async_sessionmaker(engine, expire_on_commit=False)
+        async with app.state.sessions() as db:
+            await initialize_resources(db)
+            await initialize_fonts(db, settings)
         logger.info("数据库初始化完成")
         yield
     finally:
@@ -62,6 +71,47 @@ app.include_router(router)
 
 # 仅向客户端展示已知错误码对应的提示，内部异常详情不进入响应。
 _SERVICE_MESSAGES = {
+    "USERNAME_TAKEN": "用户名已存在",
+    "USERNAME_RESERVED": "该用户名为命令行保留账号",
+    "PASSWORD_UNCHANGED": "新密码不能与当前密码相同",
+    "WRONG_PASSWORD": "当前密码错误",
+    "ADMIN_REQUIRED": "只有管理员可以访问管理后台",
+    "ROOT_REQUIRED": "只有 root 可以设置或管理其他管理员",
+    "ACCOUNT_PROTECTED": "不能在后台管理本人或 root 账号，请在个人菜单修改本人密码",
+    "USER_NOT_FOUND": "用户不存在",
+    "ROLE_NOT_FOUND": "角色不存在",
+    "RESOURCE_NOT_FOUND": "资源不存在",
+    "RESOURCE_EXISTS": "资源名称或同类型资源标识已存在",
+    "ROLE_EXISTS": "角色名称已存在",
+    "PROJECT_COMPLETED": "请先重新打开项目，再上传资料或发送消息",
+    "FILE_TOO_LARGE": "文件超过单个文件的大小上限",
+    "INVALID_FILE": "文件名、文件格式或资料类别不匹配，请检查后重试",
+    "EMPTY_FILE": "不能上传空文件",
+    "FILE_NOT_FOUND": "项目中未找到该文件",
+    "CAD_FORMAT": "仅支持预览 DWG 图纸",
+    "FONT_INVALID": "字体名称、格式或字形数据无效，请检查字体文件",
+    "FONT_QUOTA": "个人字体库容量不足，请删除不再需要的字体",
+    "FONT_BLOCKED": "该字体已被管理员全局停用",
+    "FONT_ACCESS": "当前账号无权执行字体操作",
+    "FONT_TOO_LARGE": "单个字体文件不能超过 32 MiB",
+    "FONT_LICENSE": "请确认有权使用该字体",
+    "FONT_EXISTS": "同名字体或相同文件已登记，请在字体库中检查",
+    "FONT_NOT_FOUND": "未找到该字体",
+    "FONT_STORAGE": "字体文件不可用或内容已改变，请检查存储目录",
+    "FONT_BUSY": "正在校验其他字体，请稍后重试",
+    "CAD_UNAVAILABLE": "图纸解析服务不可用，请检查服务端 LibreDWG 配置",
+    "CAD_INVALID": "DWG 解析失败，请检查原件是否完整或另存为兼容版本",
+    "CAD_LIMIT": "转换文件或预览数据过大，请缩小图纸范围后重试",
+    "CAD_MEMORY_LIMIT": "解析图纸时内存超限，请联系管理员检查解析服务内存配置",
+    "CAD_BLOCK_LIMIT": "图块嵌套过深或展开次数过多，请检查重复和循环引用",
+    "CAD_ENTITY_LIMIT": "图块展开后的可见图元数量超限，请关闭不需要的图层后重试",
+    "CAD_POINT_LIMIT": "曲线控制点和折线顶点总数超限，请简化复杂曲线后重试",
+    "CAD_TIMEOUT": "图纸解析超时，请简化后重试",
+    "CAD_BUSY": "图纸解析服务繁忙，请稍后重试",
+    "CAD_CHANGED": "原件与上传时的摘要不一致，已停止预览",
+    "STORAGE_UNAVAILABLE": "文件存储暂不可用，请联系管理员检查原件目录",
+    "INVALID_ATTACHMENTS": "请只引用当前项目中已有的资料",
+    "MESSAGE_CONFLICT": "本次发送编号已用于其他消息，请重新提交",
     "INVALID_CREDENTIALS": "用户名或密码错误",
     "SESSION_REQUIRED": "请重新登录",
     "PROJECT_NOT_FOUND": "项目不存在或无权访问",
@@ -89,7 +139,15 @@ def error_response(status: int, code: str, message: str, step: str, *, headers=N
 @app.exception_handler(ServiceError)
 async def service_error(request: Request, exc: ServiceError):
     """将业务异常映射为 HTTP 状态码和面向用户的中文提示。"""
-    status = {Unauthorized: 401, Forbidden: 403, NotFound: 404, Conflict: 409}
+    status = {
+        Unauthorized: 401,
+        Forbidden: 403,
+        NotFound: 404,
+        Conflict: 409,
+        InvalidMaterial: 422,
+        UploadTooLarge: 413,
+        StorageUnavailable: 503,
+    }
     step = getattr(request.scope.get("endpoint"), "__name__", "request")
     message = _SERVICE_MESSAGES.get(exc.code, "请求未能完成，请稍后重试")
     headers = {"WWW-Authenticate": "Bearer"} if isinstance(exc, Unauthorized) else None

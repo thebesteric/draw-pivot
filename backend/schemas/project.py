@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     UUID7,
@@ -51,7 +51,7 @@ class Pagination(BaseModel):
 
 
 class ProjectQuery(Pagination):
-    """定义项目列表的名称搜索、完成状态筛选和分页条件。"""
+    """定义项目图册的名称、完成标记、设计阶段和分页条件。"""
 
     q: str = Field(
         default="",
@@ -60,6 +60,9 @@ class ProjectQuery(Pagination):
         description="项目名称搜索关键词，忽略大小写，为空时不限名称",
     )
     is_completed: bool | None = Field(default=None, description="按完成标记筛选项目，省略时同时返回已完成和未完成项目")
+    stage: Literal["awaiting_upload", "assessing", "waiting_input", "designing", "reviewing", "finalized"] | None = (
+        Field(default=None, description="精确筛选设计阶段，省略时不限制阶段")
+    )
 
 
 class Page[T](BaseModel):
@@ -83,9 +86,25 @@ class ProjectSummary(BaseModel):
     is_completed: bool = Field(description="项目是否已被手动标记为完成")
     version: int = Field(description="项目当前版本号，更新项目时作为预期版本提交")
     open_question_count: int = Field(description="项目中尚未解决的问题数量")
+    has_main_dwg: bool = Field(description="是否已上传过主图，与资料评估结果相互独立")
     created_at: datetime = Field(description="项目创建时间")
     updated_at: datetime = Field(description="项目记录最后更新时间")
     last_activity_at: datetime = Field(description="项目最近活动时间，用于项目列表排序")
+
+
+class ProjectGroup(BaseModel):
+    """表示名称搜索范围内一个设计阶段和完成标记组合的项目数。"""
+
+    stage: str = Field(description="系统记录的设计阶段")
+    is_completed: bool = Field(description="是否已由用户标记完成")
+    count: int = Field(description="该组合下可见的项目总数，不受分页限制")
+
+
+class ProjectPage(Page[ProjectSummary]):
+    """项目图册及与搜索条件对应的跨页统计和待办入口。"""
+
+    groups: list[ProjectGroup] = Field(description="按阶段和完成状态分组的可见项目统计，仅受名称搜索限制")
+    attention: list[ProjectSummary] = Field(description="符合筛选且可编辑的未完成待办，按最近活动时间最多列出两项")
 
 
 class PendingQuestion(BaseModel):
@@ -102,6 +121,7 @@ class ProjectDetail(ProjectSummary):
     """在项目摘要基础上列出尚未解决的问题。"""
 
     open_questions: list[PendingQuestion] = Field(description="按提出时间排列的未解决问题列表")
+    material_counts: dict[str, int] = Field(description="按上传类别汇总的全部原件数量，缺少的类别表示尚未上传")
 
 
 class ProjectEventView(BaseModel):

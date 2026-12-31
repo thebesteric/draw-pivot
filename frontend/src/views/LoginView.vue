@@ -49,10 +49,9 @@ async function submit() {
         <div class="error" role="alert">{{ error }}</div>
       </form>
     </section>
-    <aside class="blueprint" aria-hidden="true">
-      <div class="legend"><span>DRAW PIVOT</span><span>INTERIOR DESIGN</span></div>
-      <img src="../assets/plan.svg" alt="" />
-      <div class="caption"><span>01　平面布置图</span><span>A-01　 /　1 : 100</span></div>
+    <aside class="atelier" aria-hidden="true">
+      <div class="legend"><span>Draw Pivot</span><span>室内施工图工作台</span></div>
+      <img src="../assets/atelier.webp" alt="" />
     </aside>
   </main>
 </template>

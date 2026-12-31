@@ -22,5 +22,10 @@ export const useAuth = defineStore('auth', () => {
     user.value = null
   }
 
-  return { user, restore, login, logout }
+  /** 仅控制界面可见性，服务端对每次管理请求独立鉴权。 */
+  function can(type: string, value: string) {
+    return user.value?.resources.some(item => item.resource_type === type && item.resource_value === value) ?? false
+  }
+
+  return { user, restore, login, logout, can }
 })

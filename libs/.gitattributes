@@ -1,0 +1,6 @@
+# 保留上游发布包的原始字节，避免检出时转换换行符。
+libredwg/*.tar.xz binary
+libredwg/windows-x64/*.exe binary
+libredwg/windows-x64/*.dll binary
+libredwg/windows-x64/README.txt -text
+licenses/*.txt -text

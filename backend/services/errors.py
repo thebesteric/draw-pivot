@@ -24,3 +24,15 @@ class NotFound(ServiceError):
 
 class Conflict(ServiceError):
     """表示操作与当前数据状态或唯一性约束冲突。"""
+
+
+class InvalidMaterial(ServiceError):
+    """表示文件或消息所引用的资料不符合项目要求。"""
+
+
+class UploadTooLarge(ServiceError):
+    """表示单个上传文件超出服务配置的大小上限。"""
+
+
+class StorageUnavailable(ServiceError):
+    """表示原件存储不可用或现有原件缺失。"""

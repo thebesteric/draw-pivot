@@ -1,7 +1,8 @@
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from backend.domain.cad import Bounds, InspectionReport
+from backend.domain.cad import Bounds, CadDocument, InspectionReport
+from backend.schemas.cad import CadPreview
 
 
 class CadAdapter(ABC):
@@ -11,12 +12,12 @@ class CadAdapter(ABC):
     def inspect(self, source: str) -> InspectionReport:
         """预检源图，返回图纸元数据和影响后续操作的问题。"""
 
-    def extract(self, source: str, selection: Bounds | None) -> dict:
+    def extract(self, source: str, selection: Bounds | None) -> CadDocument:
         """提取指定范围内的图元，未指定范围时处理整张图纸。"""
         raise NotImplementedError("Entity extraction is not implemented.")
 
-    def render_preview(self, document: dict, sheet_id: str) -> tuple[str, dict[str, str]]:
-        """渲染指定图纸的 SVG 预览并返回图元映射。"""
+    def render_preview(self, document: CadDocument, sheet_id: str) -> CadPreview:
+        """生成指定图纸的 SVG 参数，每个元素内嵌源图映射。"""
         raise NotImplementedError("SVG preview rendering is not implemented.")
 
     def write_dwg(self, source_copy: Path, document: dict) -> Path:

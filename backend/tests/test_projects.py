@@ -20,7 +20,7 @@ from backend.main import app
 from backend.schemas.project import ProjectCreate, ProjectUpdate
 from backend.services.auth_service import AuthService
 from backend.storage.database import create_engine, get_db
-from backend.storage.schema import Base, Job, ProjectMember, Question, Revision
+from backend.storage.schema import Base, Job, Project, ProjectMember, Question, Revision
 from backend.storage.sync import init_db_schema
 
 requires_db = pytest.mark.skipif(os.getenv("RUN_DB_TESTS") != "1", reason="需要独立测试库")
@@ -41,6 +41,8 @@ def test_project_validation():
 def test_auth_required_for_projects(monkeypatch):
     """验证未登录用户无法访问项目接口。"""
     monkeypatch.setattr("backend.main.init_db_schema", AsyncMock())
+    monkeypatch.setattr("backend.main.initialize_resources", AsyncMock())
+    monkeypatch.setattr("backend.main.initialize_fonts", AsyncMock())
     client = TestClient(app)
     path = f"{PROJECTS}/019114ac-781b-7d77-81de-16535741f0ea"
     with client as c:
@@ -163,6 +165,38 @@ async def check_access(monkeypatch):
         assert (await owner.get(path)).json()["data"]["name"] == "更新名称"
         assert (await other.get(PROJECTS)).json()["data"]["total"] == 1
         assert (await owner.get(path + "/events")).json()["data"]["total"] == 0
+
+
+@requires_db
+def test_album_filters(monkeypatch):
+    """图册统计不受当前页限制，不能跨账号泄露待办或将只读项目分派给查看者。"""
+    asyncio.run(check_album_filters(monkeypatch))
+
+
+async def check_album_filters(monkeypatch):
+    """组合阶段、名称、完成状态和分页，核实统计与待办的权限范围。"""
+    async with project_api(monkeypatch) as (owner, other, sessions, _):
+        item = (await owner.post(PROJECTS, json={"name": "庭院一期"})).json()["data"]
+        await owner.post(PROJECTS, json={"name": "庭院二期"})
+        viewer = UUID((await other.get("/api/v1/auth/me")).json()["data"]["id"])
+        key = UUID(item["id"])
+        async with sessions.begin() as db:
+            await db.execute(update(Project).where(Project.id == key).values(stage="reviewing"))
+        first = (await owner.get(PROJECTS, params={"page_size": 1})).json()["data"]
+        assert first["items"][0]["id"] != item["id"]
+        assert first["attention"][0]["id"] == item["id"]
+        assert sum(group["count"] for group in first["groups"]) == 2
+        hidden = (await other.get(PROJECTS)).json()["data"]
+        assert not hidden["attention"] and not hidden["groups"]
+        async with sessions.begin() as db:
+            db.add(ProjectMember(project_id=key, user_id=viewer, role="viewer"))
+        shared = (await other.get(PROJECTS + "?stage=reviewing")).json()["data"]
+        assert shared["total"] == 1 and not shared["attention"]
+        closed = (await owner.get(PROJECTS + "?stage=reviewing&is_completed=true")).json()["data"]
+        assert closed["total"] == 0 and not closed["attention"]
+        second = (await owner.get(PROJECTS, params={"q": "二期"})).json()["data"]
+        assert not second["attention"] and sum(group["count"] for group in second["groups"]) == 1
+        assert (await owner.get(PROJECTS + "?stage=missing")).status_code == 422
 
 
 @requires_db

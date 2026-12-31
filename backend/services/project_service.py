@@ -11,6 +11,8 @@ from backend.schemas.project import (
     ProjectCreate,
     ProjectDetail,
     ProjectEventView,
+    ProjectGroup,
+    ProjectPage,
     ProjectQuery,
     ProjectSummary,
     ProjectUpdate,
@@ -32,7 +34,7 @@ class ProjectService:
         """仅允许项目所有者和具有编辑角色的成员修改项目。"""
         return project.owner_id == self.user_id or role == "editor"
 
-    async def _require_access(self, project_id: UUID, *, write: bool = False):
+    async def require_access(self, project_id: UUID, *, write: bool = False):
         """校验项目可见性，写操作还需锁定项目并核对编辑权限。"""
         row = await self.projects.accessible(project_id, self.user_id, lock=write)
         # 对无权访问的用户隐藏私有项目是否存在。
@@ -43,8 +45,8 @@ class ProjectService:
             raise Forbidden("PROJECT_READ_ONLY", "The user has read-only access to this project.")
         return project, role
 
-    def _summary(self, project: Project, role: str | None, count: int) -> ProjectSummary:
-        """根据当前用户的角色和问题数量组装项目摘要。"""
+    def _summary(self, project: Project, role: str | None, count: int, has_main: bool) -> ProjectSummary:
+        """结合编辑权限、问题数量和主图上传状态组装项目摘要。"""
         return ProjectSummary(
             id=project.id,
             name=project.name,
@@ -55,16 +57,19 @@ class ProjectService:
             is_completed=project.is_completed,
             version=project.version,
             open_question_count=count,
+            has_main_dwg=has_main,
             created_at=project.created_at,
             updated_at=project.updated_at,
             last_activity_at=project.last_activity_at,
         )
 
-    def _detail(self, project: Project, role: str | None, questions) -> ProjectDetail:
-        """将未解决问题及其数量合并到项目详情。"""
-        summary = self._summary(project, role, len(questions))
+    async def _detail(self, project: Project, role: str | None, questions) -> ProjectDetail:
+        """对已授权或刚创建的项目，附加资料汇总和未解决问题。"""
+        counts = await self.projects.material_counts(project.id)
+        summary = self._summary(project, role, len(questions), bool(counts.get("main_dwg")))
         return ProjectDetail(
             **summary.model_dump(),
+            material_counts=counts,
             open_questions=[PendingQuestion.model_validate(q) for q in questions],
         )
 
@@ -72,35 +77,44 @@ class ProjectService:
         """以当前用户为所有者创建私有项目并返回初始状态。"""
         project = Project(name=data.name, owner_id=self.user_id)
         await self.projects.save(project)
-        result = self._detail(project, None, [])
+        result = await self._detail(project, None, [])
         await self.db.commit()
         return result
 
-    async def list_projects(self, query: ProjectQuery) -> Page[ProjectSummary]:
-        """分页查询可见项目，并逐项计算当前用户的编辑权限。"""
-        rows, total = await self.projects.list_visible(
+    async def list_projects(self, query: ProjectQuery) -> ProjectPage:
+        """按完成标记和设计阶段交叉筛选，合并跨页数量与待办入口。"""
+        rows, counts, tasks = await self.projects.list_visible(
             self.user_id,
             q=query.q.strip(),
             is_completed=query.is_completed,
+            stage=query.stage,
             page=query.page,
             page_size=query.page_size,
         )
-        return Page[ProjectSummary](
-            items=[self._summary(project, role, count) for project, role, count in rows],
-            total=total,
+        groups = [ProjectGroup.model_validate(row) for row in counts]
+        return ProjectPage(
+            items=[self._summary(*row) for row in rows],
+            attention=[self._summary(*row) for row in tasks],
+            groups=groups,
+            total=sum(
+                group.count
+                for group in groups
+                if (query.stage is None or query.stage == group.stage)
+                and (query.is_completed is None or query.is_completed == group.is_completed)
+            ),
             page=query.page,
             page_size=query.page_size,
         )
 
     async def detail(self, project_id: UUID) -> ProjectDetail:
         """读取可见项目的最新状态和未解决问题，不修改项目。"""
-        project, role = await self._require_access(project_id)
-        return self._detail(project, role, await self.projects.open_questions(project_id))
+        project, role = await self.require_access(project_id)
+        return await self._detail(project, role, await self.projects.open_questions(project_id))
 
     async def update(self, project_id: UUID, data: ProjectUpdate) -> ProjectDetail:
         """校验版本和完成条件，在同一事务中保存项目变更及状态事件。"""
         # 锁定项目后再比对版本，保证并发请求不能同时通过同一版本的校验。
-        project, role = await self._require_access(project_id, write=True)
+        project, role = await self.require_access(project_id, write=True)
         if data.expected_version != project.version:
             raise Conflict("PROJECT_VERSION_CONFLICT", "The project version has changed.")
 
@@ -134,13 +148,13 @@ class ProjectService:
             project.version += 1
             project.last_activity_at = datetime.now(UTC)
             await self.projects.save(project)
-        result = self._detail(project, role, questions)
+        result = await self._detail(project, role, questions)
         await self.db.commit()
         return result
 
     async def events(self, project_id: UUID, pagination: Pagination) -> Page[ProjectEventView]:
         """校验访问权限后分页返回项目的完成状态变更记录。"""
-        await self._require_access(project_id)
+        await self.require_access(project_id)
         rows, total = await self.projects.events(project_id, pagination.page, pagination.page_size)
         return Page[ProjectEventView](
             items=[ProjectEventView.model_validate(event) for (event,) in rows],

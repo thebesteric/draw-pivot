@@ -2,6 +2,7 @@ import hashlib
 
 from pwdlib import PasswordHash
 
+ROOT_USERNAME = "root"
 passwords = PasswordHash.recommended()
 
 

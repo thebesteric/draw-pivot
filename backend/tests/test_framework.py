@@ -65,8 +65,12 @@ def test_api_without_database(monkeypatch):
     """模拟数据库初始化，验证健康检查和未登录请求的错误响应。"""
     initialize = AsyncMock()
     monkeypatch.setattr("backend.main.init_db_schema", initialize)
+    bootstrap = AsyncMock()
+    monkeypatch.setattr("backend.main.initialize_resources", bootstrap)
+    monkeypatch.setattr("backend.main.initialize_fonts", AsyncMock())
     with TestClient(app) as client:
         initialize.assert_awaited_once()
+        bootstrap.assert_awaited_once()
         health = client.get("/api/v1/health").json()
         assert health["succeed"] is True
         assert health["code"] == health["http_status"] == 200
@@ -77,6 +81,11 @@ def test_api_without_database(monkeypatch):
         assert response.json()["code"] == response.json()["http_status"] == 401
         assert response.json()["data"]["code"] == "SESSION_REQUIRED"
         assert response.json()["message"] == "请重新登录"
+        # 管理接口与改密接口必须经过会话校验，匿名请求不能触发数据库写入。
+        for path in ("users", "roles", "resources", "cad-fonts"):
+            assert client.get(f"/api/v1/{path}").status_code == 401
+        assert client.post("/api/v1/users", json={"username": "test", "password": "test-only"}).status_code == 401
+        assert client.put("/api/v1/auth/password", json={}).status_code == 401
         invalid = client.post("/api/v1/auth/login", json={"password": "private"})
         assert invalid.status_code == 422
         assert invalid.json()["data"]["code"] == "INVALID_REQUEST"
@@ -113,6 +122,8 @@ def test_server_error_result(monkeypatch, error, status, code):
 
     # 在服务入口模拟故障，避免建立真实数据库连接。
     monkeypatch.setattr("backend.main.init_db_schema", AsyncMock())
+    monkeypatch.setattr("backend.main.initialize_resources", AsyncMock())
+    monkeypatch.setattr("backend.main.initialize_fonts", AsyncMock())
     monkeypatch.setitem(app.dependency_overrides, auth_service, fail)
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get("/api/v1/auth/me", headers={"Authorization": "Bearer test"})

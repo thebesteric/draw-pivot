@@ -1,16 +1,16 @@
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class Settings(BaseSettings):
-    """从环境变量和项目根目录的 .env 文件读取应用、数据库及会话配置。"""
+class CadToolSettings(BaseSettings):
+    """单独加载 CAD 命令行工具配置，生成测试图纸时无需提供数据库或登录密钥。"""
 
     model_config = SettingsConfigDict(
         env_file=ROOT / ".env",
@@ -19,10 +19,31 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    cad_dwg2dxf_path: Path | None = Field(default=None, description="预览转换程序路径，省略时搜索本机平台目录和 PATH")
+    cad_dxf2dwg_path: Path | None = Field(default=None, description="生成测试图纸的转换程序路径，省略时搜索本机平台目录和 PATH")
+
+
+class Settings(CadToolSettings):
+    """从环境变量和项目根目录的 .env 文件读取应用、数据库及会话配置。"""
+
     # ========= 应用配置 =========
     app_host: str = Field(default="127.0.0.1", description="后端服务监听地址")
     app_port: int = Field(default=8000, ge=1, le=65535, description="后端服务监听端口")
     web_port: int = Field(default=5173, ge=1, le=65535, description="前端开发服务器监听端口")
+
+    # ========= 项目资料 =========
+    file_storage_root: Path = Field(
+        default=ROOT / "data" / "projects", description="项目原件目录，相对路径从项目根目录解析"
+    )
+    max_upload_mb: int = Field(default=100, gt=0, description="单个项目文件大小上限，单位为 MiB")
+    cad_personal_font_mb: int = Field(default=256, ge=1, description="每位用户个人字体库容量上限，单位为 MiB")
+    cad_font_dir: Path = Field(default=Path("data/fonts/system"), description="系统预置字体目录，支持项目相对路径或绝对路径")
+    cad_font_upload_dir: Path = Field(default=Path("data/fonts/uploads"), description="管理员及个人上传的字体目录，支持项目相对路径或绝对路径")
+    cad_timeout_seconds: int = Field(default=45, ge=1, le=150, description="单次图纸转换和提取的总时限，单位为秒")
+    cad_memory_mb: int = Field(default=768, ge=128, description="单个解析子进程的内存上限，单位为 MiB")
+    cad_max_entities: int = Field(default=80000, gt=0, description="单张预览允许的最大可见图元数，按图块展开后计算")
+    cad_max_points: int = Field(default=800000, gt=0, description="单张预览的路径端点、控制点和文字锚点总数上限")
+    cad_preview_mb: int = Field(default=40, gt=0, description="单张图纸预览结果的大小上限，单位为 MiB")
 
     # ========= 数据库配置 =========
     db_host: str = Field(default="127.0.0.1", description="PostgreSQL 服务器地址")
@@ -35,11 +56,14 @@ class Settings(BaseSettings):
     jwt_secret_key: SecretStr = Field(min_length=32, description="签发和验证 JWT 访问令牌的密钥")
     jwt_algorithm: Literal["HS256"] = Field(default="HS256", description="JWT 签名和验签算法")
     jwt_access_token_expire_minutes: int = Field(default=15, gt=0, description="访问令牌最长有效期，单位为分钟")
-    jwt_refresh_token_expire_minutes: int = Field(
-        default=480,
-        gt=0,
-        description="从首次登录起允许刷新令牌的总时长，单位为分钟，轮换令牌不延长此期限",
-    )
+    jwt_refresh_token_expire_minutes: int = Field(default=480, gt=0, description="从首次登录起允许刷新令牌的总时长，单位为分钟，轮换令牌不延长此期限")
+
+    @model_validator(mode="after")
+    def validate_font_directories(self) -> Self:
+        """防止将个人上传目录作为预置目录扫描，解析相对路径和目录链接后再比较。"""
+        if (ROOT / self.cad_font_dir).resolve() == (ROOT / self.cad_font_upload_dir).resolve():
+            raise ValueError("System and uploaded fonts must use separate directories.")
+        return self
 
     @property
     def database_url(self) -> URL:

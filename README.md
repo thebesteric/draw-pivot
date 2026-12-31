@@ -1,6 +1,6 @@
 # Draw Pivot
 
-室内施工图工作台。后端已支持会话登录和项目管理。前端登录后进入项目列表占位页，项目管理可通过 API 文档试用。CAD 适配器只提供模拟预检，无法处理真实 DWG。
+室内施工图工作台。登录后可新建、搜索和管理项目，进入工作台保存原始资料、补件与项目留言，查看项目阶段、待回复问题和完成记录。支持 DWG 只读预检和模型空间预览，自动出图与 AI 回复尚未接入。
 
 [业务需求](docs/requirements.md) · [技术架构](docs/architecture.md) · [开发任务](docs/TODO.md)
 
@@ -20,11 +20,13 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 uv run python -c "from pathlib import Path; import re, secrets; p = Path('.env'); data = p.read_bytes(); p.write_bytes(re.sub(rb'(?m)^JWT_SECRET_KEY=(?=\r?$)', b'JWT_SECRET_KEY=' + secrets.token_urlsafe(48).encode(), data))"
 ```
 
-首次使用时运行以下命令创建工作台账号。命令会先自动检查数据库并补齐表结构。
+首次部署时，在项目根目录运行以下命令创建超级管理员。命令会先检查数据库结构，可在启动服务前执行。
 
 ```powershell
-uv run python -m backend.create_user designer
+uv run python -m backend.create_user root
 ```
+
+在交互式终端中输入两次密码，长度为 8 至 256 个字符，输入过程不回显。命令只接受用户名参数。服务启动不会创建、提权或重置任何账号，已有同名账号时命令会拒绝覆盖。
 
 分别在两个终端中启动后端和前端。
 
@@ -36,7 +38,71 @@ uv run python -m backend.main
 npm --prefix frontend run dev
 ```
 
-默认打开 [工作台](http://localhost:5173/)，使用创建的账号登录。还可查看 [API 文档](http://127.0.0.1:8000/docs) 和 [进程健康检查](http://127.0.0.1:8000/api/v1/health)。后端在数据库初始化成功后开始接受请求。
+默认打开 [工作台](http://localhost:5173/)，使用 `root` 登录。还可查看 [API 文档](http://127.0.0.1:8000/docs) 和 [进程健康检查](http://127.0.0.1:8000/api/v1/health)。后端在数据库初始化成功后开始接受请求。
+
+## 账号与权限
+
+1. 使用创建账号时设置的密码登录。要修改本人密码，点击右上角头像，选择「修改密码」。
+2. 管理员可在头像菜单中点击「Admin 管理后台」进入 `/admin`。在「用户管理」中创建普通账号，也可运行 `uv run python -m backend.create_user designer`。
+3. 只有 `root` 可以点击「设为管理员」或「撤销管理员」。普通管理员可以给其他普通用户授权和重置密码，不能管理本人、`root` 或其他管理员。身份变更、重置密码及本人改密都会注销目标账号的全部会话。
+4. 服务启动时自动补齐[业务资源清单](backend/domain/resources.py)中的菜单和按钮。管理员可在「资源管理」中登记其他资源，按业务需要在「角色管理」中创建角色并勾选资源，再到「用户管理」点击「授权」分配角色和直接资源。
+
+**升级提示**　已有账号、业务角色和授权关系保持原样。如旧版 `root` 仍在使用原来的默认密码，请登录后立即改密。管理员身份由 `is_admin` 标记，系统不预置任何角色，角色名称也不影响管理身份。
+
+角色和直接授权取并集。当前仅登记工作台功能并提供授权配置，未将这些资源作为项目操作的额外门槛。项目仍按所有者及成员关系隔离，管理员也不能直接读取其他用户的私有项目。接口和数据结构见[技术架构](docs/architecture.md#51-身份与项目权限)。
+
+## 项目管理
+
+登录后点击「新建项目」，提交名称后进入项目详情。已有项目可以点击列表中的名称进入。搜索、完成状态和页码保存在地址栏中，刷新页面或从详情返回时可恢复原列表。只读成员可以查看详情和完成记录。
+
+「标记完成」与「重新打开」可在列表和详情中操作，不改变设计阶段或图纸修订。项目版本用于检查并发修改，遇到版本冲突时页面会读取最新数据，请核对后再提交。
+
+## 项目工作台
+
+进入项目后，宽屏从左到右展示项目资料、文件预览和对话，窄屏通过顶部标签切换。可以先留言，后续再上传主图及补充资料。已完成项目和只读成员仍可查阅资料、下载原件和翻阅对话。
+
+- 点击「上传资料」或资料栏的加号，每次追加一份主图、文档、效果图或补件。同名文件分别保存，每次上传都有独立编号。
+- 选中文件可下载原件，或点击「引用到对话」。留言框的回形针可直接上传新附件。文件在上传后立即保存，取消引用只会从草稿中移除它。点击「发送」或按 Ctrl + Enter 保存留言。
+- 点击留言里的文件名可打开相应原件。选中文件后点击「关联留言」可查看引用记录。通过「全部对话」返回项目历史，点击刷新图标读取其他成员的最新留言。
+- 支持 DWG，文档 PDF、DOCX、XLSX、PPTX、TXT、MD、CSV，以及 PNG、JPEG、WebP 图片。DWG、图片及不超过 1 MiB 的 UTF-8 文本可在线预览，其他格式请下载查看。
+
+### DWG 图纸预览
+
+服务端通过 [LibreDWG 0.15](https://github.com/LibreDWG/libredwg/releases/tag/0.15) 转换图纸副本，再用 ezdxf 提取几何。Git 管理 [Windows x64 运行文件和 macOS、Linux 构建源码](libs/README.md)。客户端无需安装 CAD。
+
+在仓库根目录执行以下命令。Windows x64 直接验证随仓库提供的程序。macOS 和 Linux 首次运行需要本机 C 编译器、Make 和 `pkg-config`，会从仓库源码构建，之后只校验版本和双向转换。macOS 可使用 Xcode Command Line Tools 和 `brew install pkgconf` 准备构建环境。
+
+```powershell
+uv sync --locked
+uv run --locked python -m scripts.install_libredwg
+```
+
+也可直接使用系统安装的 LibreDWG。例如 macOS 可执行 `brew install libredwg`，确保启动后端的环境能通过 PATH 找到 `dwg2dxf`。显式指定 `CAD_DWG2DXF_PATH` 时路径必须有效。旧配置若指向 `libs/libredwg/dwg2dxf.exe`，请移除该覆盖或改为 `libs/libredwg/windows-x64/dwg2dxf.exe`。缺少转换器时仍能保存和下载原件。
+
+1. 选择「上传主图」，可用 [餐厅示例](backend/tests/fixtures/dining.dwg) 试用。打开 DWG 时自动预检，点「预检」检查版本、图层、布局、外参和未显示对象。补充 DWG 可单独预览，正式评估仍需主图。
+2. 滚轮缩放，拖动平移，点击图元查看源句柄和图层。用放大镜按句柄、图层、类型或文字查找。点「框选」后向任意方向拖动，选区边缘可吸附外框。示例整图为 6000 × 4200 mm。
+3. [无单位示例](backend/tests/fixtures/unitless.dwg) 初始只显示图形单位。可选择源图单位，或定位直线 `36` 并点「标定」，输入门扇实际长度 900 mm。选区和换算比例按账号、项目、原件保存在当前浏览器，清除站点数据会重置。
+
+4. 在「预检」查看模型空间和块展开后的数量，以及正常省略、近似显示和失败统计。如果图纸有 Defpoints 定义点，勾选「显示定义点」可查看、查找和框选这些辅助点。
+5. 点「图层」搜索、隐藏或单独查看某层。「全部显示」包含原图关闭或冻结的图层和定义点，「恢复原图层」回到初始显隐状态。查找、框选计数和适应窗口都只考虑当前可见图元。
+6. 点「原图配色」在浅底统一配色和深底原色间切换。可在「图层」中分别开关线型、线宽，查看字体映射或指定中文字体。显示设置仅影响本次预览，原件保持不变。
+7. 通过「查找图元」输入线型名或内嵌文字，例如 `TG_BC`。选中匹配项后点「查看线型」，可直接放大到文字标记。缩小时会隐藏过小的标记。复杂线型中的形文件符号仍只显示线段和间隔。
+
+#### CAD 字体配置
+
+「预检 → 字体依赖」分别列出图纸引用的主字体、大字体和线型字体。未入库表示服务器字体库没有匹配项，浏览器仍可能通过本机字体显示。引用数量按关联文字段统计，线型按样式计数，同一段可能同时引用主字体和大字体。补齐后点击「重新检测」即可，无需重新上传图纸。
+
+登录后从右上角「账号菜单 → 我的字体库」批量上传、搜索、启停或删除个人字体，也可查看只读的系统字体。个人字体只影响自己的预览。同名时优先使用个人版本，停用或删除后回退到系统版本。勾选预检中的「仅用系统字体」可以对比显示效果。「上传个人字体」会在批次中至少一个文件成功后自动切回个人优先并重新解析一次。
+
+管理员在「管理后台 → 字体库」管理共享字体。管理员停用的文件无法通过个人库中的相同内容重新启用。上传前需确认使用授权，支持 SHX、TTF、TTC、OTF，每个文件单独校验，最大 32 MiB。个人容量由 `CAD_PERSONAL_FONT_MB` 配置，默认每人 256 MiB，停用项仍占容量。管理员和个人上传的字体保存在 `CAD_FONT_UPLOAD_DIR`，默认使用 `data/fonts/uploads`，相同内容只保留一份。
+
+服务端启动时从 `.env` 的 `CAD_FONT_DIR` 顶层登记新文件，默认使用 `data/fonts/system`。只在此目录部署可信且有权使用的字体，保留原文件名。目录登记默认启用，授权状态待管理员确认。停用状态跨重启保留，已登记文件发生内容变化时不会自动信任新摘要。字体文件不随代码仓库分发。
+
+两个字体目录必须分开，并与数据库一起备份。迁移目录时，按来源分别移动文件并保留磁盘文件名，更新配置后重启后端。`s_cad_fonts` 只保存来源和文件定位键，目录变化无需修改数据库记录。
+
+「图层 → 字体映射」中可查看各字体的使用数量。优先按原文件名匹配，缺字时尝试目录内的同类矢量字体、宋体或微软雅黑，最后交给浏览器显示。手动指定中文字体后使用本机字体，选「按原图自动映射」可恢复矢量显示。未配置字体文件时仍可预览。常规 GBK 大字体已支持横排，扩展组合字、竖排及字体集合中首个字面之外的字形仍需核对。
+
+预览支持实体填充、双色线性渐变、图案线、孔洞和遮罩，按 CAD 重绘顺序显示二维模型空间。过密图案可能仅显示轮廓，特殊渐变可能以实色显示。曲线、文本锚点、字体和外参仍需对照原件核实。生产环境需另行验证实际图纸兼容性，并使用低权限、限制网络和文件访问的隔离环境运行转换器。
 
 ## 试用项目管理 API
 
@@ -55,6 +121,14 @@ npm --prefix frontend run dev
 | `GET /projects/{id}` | 查看项目阶段、活动修订和未解决的问题 |
 | `PATCH /projects/{id}` | 用 `{"expected_version":1,"name":"客厅改造一期","is_completed":true}` 改名并标记完成。两个修改项可单独提交 |
 | `GET /projects/{id}/events` | 分页查看完成和重新打开的记录，包括操作人、操作时间和前后状态 |
+| `POST /projects/{id}/files` | 使用 multipart 表单提交 `file` 和 `category`，类别取 `main_dwg`、`document`、`render` 或 `supplement` |
+| `GET /projects/{id}/files` | 用 `page` 和 `page_size` 分页读取原件信息 |
+| `GET /projects/{id}/files/{file_id}` | 携带访问令牌下载原始字节，成功响应为二进制附件 |
+| `GET /projects/{id}/files/{file_id}/preview` | 读取 DWG 预检报告、字体依赖、图层、样式和 SVG 图元 |
+| `GET /cad-fonts`、`POST /cad-fonts` | 管理员查看目录或上传字体，上传字段为 `file` 和 `license_confirmed` |
+| `PUT /cad-fonts/{id}` | 管理员更新 `is_enabled`，首次确认使用授权时传 `license_confirmed=true` |
+| `POST /projects/{id}/messages` | 提交 `{"client_request_id":"msg_001","content":"补充客厅说明","file_ids":[]}`。重试同一消息请沿用请求编号 |
+| `GET /projects/{id}/messages` | 可带 `limit`、`before` 和 `file_id`，返回 `data.items` 和 `data.has_more` |
 
 重新打开时将 `is_completed` 设为 `false`，`expected_version` 使用最新响应中的 `data.version`。如收到 HTTP 409 且 `data.code` 为 `PROJECT_VERSION_CONFLICT`，先重新读取项目，核对变更后再提交。未解决的问题和仍在处理的设计任务也会返回 409，详见[接口说明](docs/architecture.md)。
 
@@ -82,7 +156,7 @@ SQLAlchemy 在插入时通过 `uuid_utils.compat.uuid7` 生成主键，调用 `a
 
 新增列建议使用可空字段或声明 `server_default`。非空列也可用可编译为 SQL 的常量 `default` 回填旧记录。表内有数据且无法确定必填值时，启动会报出表名和列名。此时需要确定历史数据的取值，或先增加可空字段再分步处理。
 
-启动时检查主键、字段类型及可空性。遇到与模型不兼容的结构会中止启动，不自动转换原有主键。删列、重命名、调整原有约束等变更需单独审核执行。未在 ORM 中声明的表和列会保留。
+启动时检查主键、字段类型及可空性。遇到与模型不兼容的结构会中止启动，不自动转换原有主键。本次升级会在首次同步时删除 `s_resources.parent_id` 和 `s_resources.order_index`，如需保留旧菜单结构请事先备份。其他未在 ORM 中声明的表和列会保留。
 
 每个请求或后台任务使用独立的数据库会话。用户通过认证后，服务端将用户名写入 `db.info["audit_actor"]`。Agent 任务使用 `async_sessionmaker` 创建会话时传入 `info={"audit_actor": "agent"}`。未指定操作人的系统任务和账号创建命令使用 `system`。通过 SQLAlchemy ORM 新增记录会写入创建人和最后更新人，后续更新只自动写入最后更新人。直接执行原生 SQL 不经过 ORM 审计事件。
 
@@ -98,10 +172,22 @@ SQLAlchemy 在插入时通过 `uuid_utils.compat.uuid7` 生成主键，调用 `a
 | `WEB_PORT` | Vite 开发端口，默认 `5173` |
 | `DB_HOST`、`DB_PORT`、`DB_NAME` | PostgreSQL 地址、端口和数据库名 |
 | `DB_USER`、`DB_PASSWORD` | 数据库账号和原始密码，含空格或 # 时可用单引号包裹 |
+| `FILE_STORAGE_ROOT` | 原件根目录，默认 `data/projects`，相对路径以仓库根目录为准 |
+| `CAD_FONT_DIR` | 系统预置字体目录，默认 `data/fonts/system` |
+| `CAD_FONT_UPLOAD_DIR` | 管理员及个人上传字体目录，默认 `data/fonts/uploads` |
+| `CAD_PERSONAL_FONT_MB` | 每个账号的个人字体容量上限，默认 256 MiB |
+| `MAX_UPLOAD_MB` | 单个文件的最大大小，单位 MiB，默认 100 |
+| `CAD_DWG2DXF_PATH` | 可选，预览转换程序。省略时依次查找 `libs/libredwg/<系统>-<架构>/` 和 PATH |
+| `CAD_DXF2DWG_PATH` | 可选，生成测试图纸的转换程序，查找顺序同上 |
+| `CAD_TIMEOUT_SECONDS`、`CAD_MEMORY_MB` | 单次转换和提取总时限默认 45 秒，每个子进程内存监测上限默认 768 MiB |
+| `CAD_MAX_ENTITIES`、`CAD_MAX_POINTS` | 单张图默认允许 80,000 个可见图元及 800,000 个路径端点、控制点和文字锚点 |
+| `CAD_PREVIEW_MB` | 几何提取结果的大小上限，默认 40 MiB |
 | `JWT_SECRET_KEY` | 必填的随机签名密钥，至少 32 个字符，生成方法见本地启动 |
 | `JWT_ALGORITHM` | 签名和验签算法，当前限定为 `HS256` |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | JWT 访问令牌有效分钟数，默认 15 |
 | `JWT_REFRESH_TOKEN_EXPIRE_MINUTES` | 单次登录的总有效分钟数，默认 480，刷新不会延长此期限 |
+
+原件目录须可写并持久保存，不能作为静态资源目录公开。多实例应共用原件目录，备份时同时保存 PostgreSQL 数据和文件。变更目录时需要一起迁移原件。部署时请在反向代理设置请求体上限，给 multipart 表单元数据预留空间。
 
 Vite 开发服务器从根目录读取服务地址和端口，将 `/api` 代理到 FastAPI。工作台把访问令牌保存在内存中，刷新令牌放在当前标签页的 `sessionStorage` 中，刷新页面后自动恢复登录。切换到 Bearer 版本后需重新登录。生产部署应使用 HTTPS，反向代理需转发 `Authorization` 并避免记录凭据，前端路由应回退到 `index.html`。同源脚本可以读取刷新令牌，应严格防范跨站脚本注入。
 
@@ -113,6 +199,23 @@ Vite 开发服务器从根目录读取服务地址和端口，将 `/api` 代理�
 uv run pytest -q
 npm --prefix frontend run build
 ```
+
+### 浏览器回归测试
+
+[Playwright 用例](frontend/tests/projects.spec.ts) 会在测试账号中创建并保留项目。请使用连接到独立测试库的前后端服务，准备两个密码相同、用户名不同的测试账号，分别填入下方变量。首次运行需安装 Chromium。
+
+```powershell
+npm --prefix frontend exec -- playwright install chromium
+$env:TEST_URL = "http://127.0.0.1:5173"
+$env:TEST_USER = "designer"
+$env:TEST_OTHER = "observer"
+$env:TEST_PASSWORD = Read-Host "测试账号密码" -MaskInput
+npm --prefix frontend run test:e2e
+```
+
+要同时运行[后台管理用例](frontend/tests/rbac.spec.ts)，在运行 Playwright 前用 `$env:TEST_ROOT_PASSWORD = Read-Host "测试库 root 密码" -MaskInput` 配置独立测试库管理员密码。该用例会创建并保留测试管理员、普通用户、角色和资源。
+
+### PostgreSQL 集成测试
 
 默认跳过 PostgreSQL 集成测试。要验证并发初始化、项目权限、版本冲突和登录会话，请在单独的终端中将 `DB_*` 指向独立测试库。测试会自动补建数据库和表。项目接口测试使用独立的临时 schema，测试账号需有创建 schema 的权限。
 

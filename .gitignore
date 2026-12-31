@@ -1,9 +1,21 @@
+# Windows 使用已验证的发行文件，macOS 和 Linux 从同一份源码构建，生成物留在本机。
+/libs/libredwg/*
+!/libs/libredwg/libredwg-0.15.tar.xz
+!/libs/libredwg/windows-x64/
+/libs/libredwg/windows-x64/*
+!/libs/libredwg/windows-x64/dwg2dxf.exe
+!/libs/libredwg/windows-x64/dxf2dwg.exe
+!/libs/libredwg/windows-x64/libredwg-0.dll
+!/libs/libredwg/windows-x64/libiconv-2.dll
+!/libs/libredwg/windows-x64/README.txt
+
 ### Python template
-.tools/
 **/bin/
 **/obj/
 jobs/
 frontend/node_modules/
+frontend/test-results/
+frontend/playwright-report/
 frontend/*.tsbuildinfo
 frontend/.env.local
 
@@ -67,6 +79,8 @@ cover/
 # Django stuff:
 *.log
 /logs/
+/data/projects/
+/data/fonts/
 local_settings.py
 db.sqlite3
 db.sqlite3-journal

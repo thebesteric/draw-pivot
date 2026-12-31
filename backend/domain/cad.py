@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -8,6 +9,94 @@ class Bounds(BaseModel):
 
     min: tuple[float, float] = Field(description="源图范围的最小坐标，依次为 X 和 Y")
     max: tuple[float, float] = Field(description="源图范围的最大坐标，依次为 X 和 Y")
+
+    def intersects(self, other: "Bounds") -> bool:
+        """按源坐标包围盒相交规则筛选图元，包含与选区边界相切的情况。"""
+        return all(self.min[i] <= other.max[i] and self.max[i] >= other.min[i] for i in (0, 1))
+
+
+class LinearGradient(BaseModel):
+    """双颜色线性渐变在源图中的方向和端点颜色。"""
+
+    start: tuple[float, float] = Field(description="渐变起点的世界坐标")
+    end: tuple[float, float] = Field(description="渐变终点的世界坐标")
+    first: str = Field(pattern=r"^#[0-9a-fA-F]{6}$", description="渐变起点的十六进制颜色")
+    last: str = Field(pattern=r"^#[0-9a-fA-F]{6}$", description="渐变终点的十六进制颜色")
+
+
+class Pen(BaseModel, frozen=True):
+    """记录与设备无关的源图画笔参数。"""
+
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$", description="解析真彩色或索引色后的十六进制颜色")
+    linetype: str = Field(description="解析继承关系后的线型名称")
+    weight_mm: float = Field(ge=0, allow_inf_nan=False, description="线宽，单位毫米，零表示最细线")
+
+
+class CadLayer(Pen):
+    """保留源图层画笔及初始显隐状态。"""
+
+    name: str = Field(description="源图层名，保持原始大小写")
+    off: bool = Field(description="图层在原图中是否关闭")
+    frozen: bool = Field(description="图层在模型空间是否冻结")
+    locked: bool = Field(description="图层在原图中是否锁定")
+
+
+class FontStyle(BaseModel, frozen=True):
+    """保存文字样式及本地字体替代策略，禁止传递外部字体路径。"""
+
+    source: str = Field(description="原始字体和大字体的文件名，未指定时为文字样式名")
+    family: Literal["hei", "song", "fang", "kai", "sans", "arial"] = Field(description="前端白名单中的字体族")
+    substitute: bool = Field(description="是否采用替代字体映射，包括 SHX 和未知字体")
+    anchor: Literal["start", "middle", "end"] = Field(description="以插入点为基准的水平对齐方式")
+    baseline: Literal["alphabetic", "central", "text-before-edge", "text-after-edge"] = Field(
+        description="首行文字基线"
+    )
+    width: float = Field(gt=0, allow_inf_nan=False, description="文字宽度比例")
+    bold: bool = Field(description="文字样式是否加粗")
+    italic: bool = Field(description="文字样式是否为斜体")
+
+
+class LineLabel(BaseModel, frozen=True):
+    """描述复杂线型一个周期内的一处文字标记，长度已换算到源图单位。"""
+
+    text: str = Field(min_length=1, max_length=128, description="线型内嵌的纯文本")
+    phase: float = Field(ge=0, description="从周期起点沿线到标记基点的距离")
+    offset: tuple[float, float] = Field(description="沿切线和法线的文字偏移量")
+    height: float = Field(gt=0, description="标记文字的实际字高")
+    rotation: float = Field(description="文字旋转角度，单位为度")
+    absolute: bool = Field(description="是否相对世界坐标轴固定方向")
+    font: FontStyle = Field(description="线型引用的文字样式")
+
+
+class EntityStyle(Pen):
+    """展开图块后共享的画笔和显示依赖。"""
+
+    layers: tuple[str, ...] = Field(min_length=1, description="首项为实际图层，其余为控制可见性的外层图块图层")
+    dashes: tuple[float, ...] = Field(default=(), description="按源图单位交替记录线段和间隔，空表示连续线")
+    font: FontStyle | None = Field(default=None, description="文字样式，非文字对象为空")
+    labels: tuple[LineLabel, ...] = Field(default=(), description="线型周期内的文字列表，简单线型为空")
+
+
+@dataclass(slots=True)
+class Geometry:
+    """保留源图对象路径、二维路径控制点或文字锚点，独立于具体 CAD 引擎。"""
+
+    id: str
+    handle: str
+    layer: str
+    kind: str
+    bounds: Bounds
+    points: list[tuple[float, float]]
+    style: EntityStyle
+    text: str | None = None
+    height: float | None = None
+    angle: float = 0
+    # 曲线路径按点记录移至、直线、二次和三次曲线指令，空串表示普通折线。
+    commands: str = ""
+    # 图案线是预览派生数据，单独存放以保留填充边界和孔洞。
+    pattern_lines: list[tuple[float, float, float, float]] | None = None
+    gradient: LinearGradient | None = None
+    line_marks: list[tuple[int, float, float, float]] | None = None
 
 
 class Issue(BaseModel):
@@ -32,4 +121,21 @@ class InspectionReport(BaseModel):
     entity_counts: dict[str, int] | None = Field(description="按图元类型统计的数量，未统计时为空")
     dependencies: list[str] | None = Field(description="源图引用的外部资源列表，未检查时为空")
     unsupported_objects: list[str] | None = Field(description="适配器无法处理的图纸对象列表，未检查时为空")
+    rendered_counts: dict[str, int] = Field(
+        default_factory=dict, description="图块展开后各类型已提取的图元数量，包含可切换的定义点"
+    )
+    ignored_counts: dict[str, int] = Field(
+        default_factory=dict, description="按原因统计的正常省略数量，例如空属性和隐藏属性"
+    )
+    failed_counts: dict[str, int] = Field(default_factory=dict, description="按对象类型统计的未能解析次数")
+    approximate_counts: dict[str, int] = Field(default_factory=dict, description="按原因统计的降级显示次数")
     issues: list[Issue] = Field(description="预检发现的问题列表，未发现问题时返回空列表")
+
+
+@dataclass(slots=True)
+class CadDocument:
+    """在单次解析中共享预检报告和选区内的源图几何。"""
+
+    report: InspectionReport
+    entities: list[Geometry]
+    layers: list[CadLayer] = field(default_factory=list)

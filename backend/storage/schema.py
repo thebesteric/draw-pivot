@@ -6,6 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     ForeignKeyConstraint,
@@ -47,7 +48,7 @@ class BaseEntity(Base):
 
 
 class User(BaseEntity):
-    """保存工作台账号、密码哈希和启用状态。"""
+    """保存工作台账号、密码哈希、启用状态和独立的管理身份。"""
 
     __tablename__ = "s_users"
     __table_args__: ClassVar = {"comment": "工作台用户账号"}
@@ -55,6 +56,62 @@ class User(BaseEntity):
     username: Mapped[str] = mapped_column(String(64), unique=True, comment="唯一登录用户名")
     password_hash: Mapped[str] = mapped_column(String(256), comment="加盐后的密码哈希值")
     is_active: Mapped[bool] = mapped_column(default=True, comment="账号是否允许登录")
+    is_admin: Mapped[bool] = mapped_column(default=False, server_default="false", comment="是否有管理后台访问权限")
+
+
+class Role(BaseEntity):
+    """保存业务定义的角色，关联的资源由角色资源表维护。"""
+
+    __tablename__ = "s_roles"
+    __table_args__: ClassVar = {"comment": "业务权限角色"}
+
+    role_name: Mapped[str] = mapped_column(String(128), unique=True, comment="唯一角色名称")
+    role_desc: Mapped[str | None] = mapped_column(String(256), comment="角色描述")
+
+
+class Resource(BaseEntity):
+    """按类型与资源值唯一标识可分配的业务权限。"""
+
+    __tablename__ = "s_resources"
+    __table_args__ = (
+        UniqueConstraint("resource_type", "resource_value"),
+        {"comment": "系统菜单、按钮等可授权资源"},
+    )
+
+    resource_name: Mapped[str] = mapped_column(String(128), unique=True, comment="唯一资源名称")
+    resource_type: Mapped[str] = mapped_column(String(32), comment="资源类型，取值由 ResourceTypeEnum 定义")
+    resource_value: Mapped[str] = mapped_column(Text, comment="菜单路径或操作权限标识")
+    description: Mapped[str | None] = mapped_column(String(256), comment="资源用途说明")
+
+
+class UserRole(BaseEntity):
+    """关联用户和业务角色，独立于项目内成员角色。"""
+
+    __tablename__ = "r_user_roles"
+    __table_args__ = (UniqueConstraint("user_id", "role_id"), {"comment": "用户角色授权"})
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), comment="用户编号")
+    role_id: Mapped[UUID] = mapped_column(ForeignKey("s_roles.id"), comment="业务角色编号")
+
+
+class RoleResource(BaseEntity):
+    """记录角色显式授予的每一项资源。"""
+
+    __tablename__ = "r_role_resources"
+    __table_args__ = (UniqueConstraint("role_id", "resource_id"), {"comment": "角色资源授权"})
+
+    role_id: Mapped[UUID] = mapped_column(ForeignKey("s_roles.id"), comment="业务角色编号")
+    resource_id: Mapped[UUID] = mapped_column(ForeignKey("s_resources.id"), comment="资源编号")
+
+
+class UserResource(BaseEntity):
+    """记录独立于角色的用户直接授权。"""
+
+    __tablename__ = "r_user_resources"
+    __table_args__ = (UniqueConstraint("user_id", "resource_id"), {"comment": "用户直接资源授权"})
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("s_users.id"), comment="用户编号")
+    resource_id: Mapped[UUID] = mapped_column(ForeignKey("s_resources.id"), comment="资源编号")
 
 
 class Session(BaseEntity):
@@ -142,6 +199,47 @@ class StoredFile:
     storage_key: Mapped[str] = mapped_column(Text, unique=True, comment="文件在存储服务中的唯一定位键")
     sha256: Mapped[str] = mapped_column(String(64), comment="文件内容的 SHA-256 摘要")
     size_bytes: Mapped[int] = mapped_column(BigInteger, comment="文件大小，单位为字节")
+
+
+class CadFont(StoredFile, BaseEntity):
+    """按内容去重的物理字体，文件名仅记录首次登记信息。"""
+
+    __tablename__ = "s_cad_fonts"
+    __table_args__: ClassVar = (
+        UniqueConstraint("sha256", name="uq_cad_fonts_sha256"),
+        {"comment": "CAD 字体物理文件"},
+    )
+
+    file_name: Mapped[str] = mapped_column(String(255), comment="首次登记的字体文件名，含扩展名")
+    font_type: Mapped[str] = mapped_column(String(16), comment="字体格式，区分普通形字体和中文大字体")
+    source: Mapped[str] = mapped_column(String(32), comment="物理文件来自配置目录或上传区")
+    is_enabled: Mapped[bool] = mapped_column(default=True, comment="全局是否允许使用此文件")
+
+
+class CadFontScope(BaseEntity):
+    """绑定系统、用户或项目与字体文件，授权声明与启停状态互相独立。"""
+
+    __tablename__ = "r_cad_font_scopes"
+    __table_args__: ClassVar = (
+        CheckConstraint(
+            "(scope_type = 'SYSTEM' AND user_id IS NULL AND project_id IS NULL) OR "
+            "(scope_type = 'USER' AND user_id IS NOT NULL AND project_id IS NULL) OR "
+            "(scope_type = 'PROJECT' AND user_id IS NULL AND project_id IS NOT NULL)",
+            name="ck_cad_font_scope_owner",
+        ),
+        Index("uq_cad_fonts_system_name", "font_name", unique=True, postgresql_where=text("scope_type = 'SYSTEM'")),
+        UniqueConstraint("user_id", "font_name"),
+        UniqueConstraint("project_id", "font_name"),
+        {"comment": "CAD 字体归属与匹配名称"},
+    )
+
+    font_id: Mapped[UUID] = mapped_column(ForeignKey("s_cad_fonts.id"), index=True, comment="物理字体编号")
+    scope_type: Mapped[str] = mapped_column(String(16), comment="所属范围，系统、个人或项目")
+    user_id: Mapped[UUID | None] = mapped_column(ForeignKey("s_users.id"), comment="个人字体所属用户编号")
+    project_id: Mapped[UUID | None] = mapped_column(ForeignKey("b_projects.id"), comment="预留项目字体所属项目编号")
+    font_name: Mapped[str] = mapped_column(String(255), comment="当前范围内匹配的字体文件名，统一小写")
+    is_enabled: Mapped[bool] = mapped_column(default=True, comment="在本范围内是否启用")
+    license_confirmed: Mapped[bool] = mapped_column(default=False, comment="当前使用方是否已确认使用授权")
 
 
 class ProjectFile(StoredFile, ProjectRecord):

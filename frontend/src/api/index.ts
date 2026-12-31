@@ -1,4 +1,5 @@
 import axios from 'axios'
+import type { Resource, User } from '../types/rbac'
 
 const options = { baseURL: '/api/v1', timeout: 10000 }
 export const api = axios.create(options)
@@ -18,6 +19,8 @@ interface ApiResult<T> {
 // 在自动重试之前统一取出业务数据，保留原始 HTTP 错误供认证和页面提示使用。
 for (const client of [api, authApi]) {
   client.interceptors.response.use((response) => {
+    // 鉴权下载直接返回原件字节，其他接口仍按统一结果模型解析。
+    if (response.config.responseType === 'blob' && response.data instanceof Blob) return response
     const result: ApiResult<unknown> = response.data
     if (result?.succeed !== true) {
       throw new axios.AxiosError('The API request failed.', 'ERR_BAD_RESPONSE', response.config, response.request, response)
@@ -39,9 +42,8 @@ interface Tokens {
 }
 
 /** 当前会话可公开展示的用户资料。 */
-export interface Profile {
-  id: string
-  username: string
+export interface Profile extends User {
+  resources: Resource[]
 }
 
 /** 记录业务请求所属的登录会话，防止切换账号后重放旧请求。 */
@@ -70,6 +72,12 @@ export async function signIn(username: string, password: string): Promise<Profil
   clearTokens()
   saveTokens(data)
   return data.user
+}
+
+/** 改密成功后服务端已撤销全部会话，同步清除本地令牌。 */
+export async function changePassword(currentPassword: string, newPassword: string) {
+  await api.put('/auth/password', { current_password: currentPassword, new_password: newPassword })
+  clearTokens()
 }
 
 /** 使用最新的刷新凭据撤销会话，即使访问令牌已过期也能退出。 */
@@ -145,6 +153,11 @@ export function installSessionRefresh(onExpired: () => void) {
     if (config.headers.get('Authorization') === `Bearer ${accessToken}`) await refresh()
     return api.request(config)
   })
+}
+
+/** 从统一错误响应提取业务码，供调用方识别版本冲突等可处理的失败。 */
+export function errorCode(error: unknown): string | undefined {
+  return axios.isAxiosError(error) ? error.response?.data?.data?.code : undefined
 }
 
 /** 优先显示接口返回的用户提示，网络异常时提供统一的中文提示。 */

@@ -122,10 +122,39 @@ async def _create_database(engine: AsyncEngine) -> None:
         await admin.close()
 
 
+def sync_font_scopes(connection: Connection) -> None:
+    """把旧系统字体目录转为系统归属，保留原接口编号、授权、启停及审计人员。"""
+    if "license_confirmed" not in {col["name"] for col in inspect(connection).get_columns("s_cad_fonts")}:
+        return
+    # 调用方持有结构同步锁，迁移在同一事务中完成。异常时旧表及约束一并恢复。
+    connection.exec_driver_sql("LOCK TABLE s_cad_fonts IN ACCESS EXCLUSIVE MODE")
+    connection.exec_driver_sql("""
+        INSERT INTO r_cad_font_scopes
+            (id, font_id, scope_type, font_name, is_enabled, license_confirmed,
+             created_at, created_by, updated_at, updated_by)
+        SELECT id, id, 'SYSTEM', file_name, is_enabled, license_confirmed,
+               created_at, created_by, updated_at, updated_by FROM s_cad_fonts
+    """)
+    connection.exec_driver_sql("DROP INDEX IF EXISTS uq_cad_fonts_upload_sha256")
+    connection.exec_driver_sql("""
+        ALTER TABLE s_cad_fonts
+        DROP CONSTRAINT IF EXISTS s_cad_fonts_file_name_key,
+        ADD CONSTRAINT uq_cad_fonts_sha256 UNIQUE (sha256),
+        DROP COLUMN license_confirmed
+    """)
+
+
 def _create_tables(connection: Connection) -> None:
-    """获取事务级锁后同步表结构，避免多个进程重复执行建表操作。"""
+    """持事务级锁同步表结构并升级旧资源表，避免多个进程重复变更。"""
     connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('draw-pivot:schema'))"))
     sync_tables(connection, Base.metadata)
+    sync_font_scopes(connection)
+    # 仅移除已废弃的两列及其表内约束，不级联删除外部依赖，其他未建模的列仍保留。
+    columns = {column["name"] for column in inspect(connection).get_columns("s_resources")}
+    if columns.intersection({"parent_id", "order_index"}):
+        connection.exec_driver_sql(
+            "ALTER TABLE s_resources DROP COLUMN IF EXISTS parent_id, DROP COLUMN IF EXISTS order_index"
+        )
 
 
 async def init_db_schema(engine: AsyncEngine) -> None:
