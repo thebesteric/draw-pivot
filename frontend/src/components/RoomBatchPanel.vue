@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { errorMessage } from '../api'
 import PlanTitleReview from './PlanTitleReview.vue'
-import { roomApi, type BatchItem, type BatchResult, type Calibration, type DrawingGroup, type PlanResult, type RoomResult } from '../api/room'
+import { roomApi, type BatchItem, type BatchResult, type Calibration, type DrawingGroup, type PlanResult, type ReviewTarget, type RoomResult } from '../api/room'
 import type { Bounds } from '../types/cad'
 
 const props = defineProps<{
@@ -106,6 +106,10 @@ const items = computed(() => result.value?.items ?? [])
 const candidates = computed(() => items.value.filter(item => !item.reason))
 const issues = computed(() => items.value.filter(item => !!item.reason))
 const visible = computed(() => pending.value ? issues.value : candidates.value)
+const evidence: Record<string, string> = {
+  COLUMN: '柱边', FRAME: '边框与开启弧', REVEAL: '对侧洞口', SWING: '门扇',
+  GLAZING: '组合窗框', SEAM: '共线微缝', JUNCTION: '垂直接头',
+}
 const reasons: Record<string, string> = {
   POINT_CONFLICT: '内部闭环、隔墙或房名冲突',
   POINT_ON_WALL: '定位点在墙上',
@@ -194,11 +198,18 @@ function review(item: BatchItem) {
   })
 }
 
+/** 只展示本轮服务端匹配的原图实例，保留旧版批量结果的兼容性。 */
+function targetsFor(item: BatchItem): ReviewTarget[] {
+  const targets = result.value?.review_targets
+  if (!targets) return []
+  return (item.review_sources ?? []).flatMap(source => Object.hasOwn(targets, source) ? [targets[source]] : [])
+}
+
 /** 定位时收起列表，留出主图核对空间。 */
-function locate(item: BatchItem) {
+function locate(item: BatchItem, bounds: Bounds = item.bounds) {
   active.value = item
   compact.value = true
-  emit('fit', item.bounds)
+  emit('fit', bounds)
 }
 onBeforeUnmount(() => controller.abort())
 </script>
@@ -297,6 +308,12 @@ onBeforeUnmount(() => controller.abort())
             <div>
               <strong>{{ i + 1 }} · {{ item.name || (item.reason ? '未确认区域' : '未命名房间') }}</strong>
               <span v-if="item.area_mm2 != null">{{ (item.area_mm2 / 1e6).toFixed(2) }} m²</span>
+              <span v-if="item.label_hints?.length">房名待核 · {{ item.label_hints.join('、') }}</span>
+              <span v-if="item.checks?.length" class="evidence">请核对{{ item.checks.map(code => evidence[code] || '边界').join('、') }}</span>
+              <button v-for="target in targetsFor(item)" :key="target.source" class="ring-target"
+                @click="locate(item, target.bounds)">
+                定位内环 {{ target.source }} · {{ Math.round(target.size_mm[0]) }} × {{ Math.round(target.size_mm[1]) }} mm
+              </button>
               <small v-if="item.reason">{{ reasons[item.reason] || '需要人工复核' }}</small>
             </div>
             <button @click="locate(item)">定位</button>
@@ -330,6 +347,7 @@ header strong { flex: 1; font-size: 14px; }
 button, select { border-radius: 5px; padding: 6px 9px; color: inherit; font-size: 12px; background: var(--wash); cursor: pointer; }
 select { width: 100%; }
 button { white-space: nowrap; }
+button.ring-target { display: block; margin: 5px 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 button:disabled { opacity: .5; cursor: default; }
 button.primary, .tabs button[aria-pressed=true] { background: var(--accent); color: white; }
 button:hover:not(:disabled) { background: var(--tint); color: var(--accent); }
@@ -341,6 +359,7 @@ article { border-top: 1px solid var(--line); padding: 10px 0; }
 article.active { background: var(--tint); }
 article div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 span, small { display: block; }
+.evidence { color: var(--green); font-size: 12px; }
 small, [role=alert] { color: #b94b19; font-size: 12px; }
 p { margin: 6px 0; }
 </style>

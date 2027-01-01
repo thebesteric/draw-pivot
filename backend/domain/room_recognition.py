@@ -9,9 +9,13 @@ from shapely.ops import polygonize
 
 from backend.domain.cad import Bounds
 from backend.domain.room import UNITS_MM, BoundaryIssue, DrawingBasis, Opening, Point, RoomResult, RoomScope, RoomShape, Wall
+from backend.domain.room_columns import Column
 from backend.domain.room_diagnostics import boundary_checks, interior_issues, open_issues
+from backend.domain.room_evidence import review_targets
 from backend.domain.room_openings import Symbol
 from backend.domain.room_walls import WallNetwork, WallTolerance, prepare_walls
+
+MAX_WALLS = 800
 
 
 class RoomError(ValueError):
@@ -27,6 +31,20 @@ class Evidence:
     labels: list[tuple[str, Point, str]] = field(default_factory=list)
     reference_length: float | None = None
     curved: bool = False
+    columns: list[Column] = field(default_factory=list)
+
+    def connected(self, scale: float | None, excluded: list[str]) -> "Evidence":
+        """仅在当前分析副本中接入可验证的柱边，保持缓存与被排除的墙体独立。"""
+        if not scale or not self.columns:
+            return self
+        ignored = set(excluded)
+        eligible = [w for w in self.walls if w.source not in ignored]
+        walls = self.walls.copy()
+        for column in self.columns:
+            walls.extend(column.connected_edges(eligible, scale))
+            if len(walls) > MAX_WALLS:
+                raise RoomError("ROOM_TOO_DENSE")
+        return replace(self, walls=walls)
 
 
 def scale_for(scope: DrawingBasis, evidence: Evidence) -> float | None:
@@ -64,6 +82,17 @@ def wall_geometry(prepared: WallNetwork, tolerance: WallTolerance) -> Geometry:
     return network
 
 
+def label_conflicts(face: Polygon, evidence: Evidence) -> list[BoundaryIssue]:
+    """边界闭合后仍要保留多处房名原文，即使内部隔墙异常已经触发拒绝。"""
+    labels = {(text, point): source for text, point, source in evidence.labels if face.covers(Position(point))}
+    if len(labels) < 2:
+        return []
+    return [
+        BoundaryIssue(code="LABELS", bounds=Bounds(min=p, max=p), sources=[key], width_mm=None, label=text)
+        for (text, p), key in list(labels.items())[:8]
+    ]
+
+
 def candidate(
     scope: RoomScope,
     evidence: Evidence,
@@ -91,7 +120,7 @@ def candidate(
     window = region.buffer(tolerance.distance)
     faces = [face for face in polygonize(network) if face.covers(center) and window.covers(face)]
     if not faces:
-        issues.extend(open_issues(network, center, prepared, evidence.walls, tolerance.grid))
+        issues.extend(open_issues(network, center, prepared, evidence.walls, tolerance.grid, scale))
         notices.append("OPEN_BOUNDARY")
         return RoomShape()
     face = min(faces, key=lambda face: face.area)
@@ -102,11 +131,13 @@ def candidate(
         if reason:
             if reason == "POINT_CONFLICT":
                 issues.extend(interior_issues(face, network, evidence.walls, tolerance.distance, tolerance.grid))
+                issues.extend(label_conflicts(face, evidence))
                 issues.extend(boundary_checks(face, prepared, tolerance.grid))
             notices.append(reason)
             return RoomShape()
     elif face.interiors or network.intersects(face.buffer(-tolerance.distance)):
         issues.extend(interior_issues(face, network, evidence.walls, tolerance.distance, tolerance.grid))
+        issues.extend(label_conflicts(face, evidence))
         issues.extend(boundary_checks(face, prepared, tolerance.grid))
         notices.append("BOUNDARY_CONFLICT")
         return RoomShape()
@@ -119,11 +150,7 @@ def candidate(
     if len(labels) > 1:
         # 同名房间也可能分属两间，只有同一位置的重复文字可以视为一处。
         if scope.seed and len(set(labels)) > 1:
-            for text, point, source in evidence.labels:
-                if (text, point) in labels:
-                    issues.append(BoundaryIssue(code="LABELS", bounds=Bounds(min=point, max=point), sources=[source]))
-                    if len(issues) >= 8:
-                        break
+            issues.extend(label_conflicts(polygon, evidence))
             notices.append("POINT_CONFLICT")
             return RoomShape()
         notices.append("MULTIPLE_NAMES")
@@ -228,8 +255,8 @@ def filter_walls(scope: RoomScope, evidence: Evidence) -> tuple[Evidence, list[W
 def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = None) -> RoomResult:
     """计算候选或验证校正稿，面积与正逆变换由服务端从同一比例生成。"""
     # 识别和保存均从未过滤的原始证据重建排除结果，防止客户端注入墙段或误用旧版本。
-    evidence, excluded_walls = filter_walls(scope, evidence)
     scale = scale_for(scope, evidence)
+    evidence, excluded_walls = filter_walls(scope, evidence.connected(scale, scope.excluded_sources))
     tolerance = WallTolerance.for_scope(scope, scale)
     notices = []
     issues = []
@@ -251,10 +278,19 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         shape = candidate(scope, evidence, tolerance, notices, scale, prepared, issues)
         polygon = Polygon(shape.boundary) if shape.boundary else None
     edges, refs, label = annotate(shape, evidence, prepared.symbols, tolerance.distance, corrected is None, notices)
+    # 只提示实际参与房间轮廓的柱子，位置与原始实例来源可回到原图核查。
+    used = {key for edge in edges for key in edge}
+    for column in evidence.columns:
+        if column.source in used and not any(issue.code == "COLUMN" and column.source in issue.sources for issue in issues):
+            bounds = Bounds(min=tuple(map(min, zip(*column.points))), max=tuple(map(max, zip(*column.points))))
+            issues.append(BoundaryIssue(code="COLUMN", bounds=bounds, sources=[column.source], width_mm=None))
     area = polygon.area * scale**2 if polygon and scale else None
     if area is not None and not isfinite(area):
         raise RoomError("ROOM_BOUNDARY")
     x, y = scope.selection.min
+    # 单间与批量使用同一组可见疑点，不能为未展示的异常生成复核目标。
+    visible_issues = issues[:8]
+    targets = review_targets(visible_issues, evidence.walls, {c.source for c in evidence.columns}, scale, tolerance)
     return RoomResult(
         scope=scope,
         shape=shape,
@@ -262,8 +298,13 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         excluded_walls=excluded_walls,
         area_mm2=area,
         notices=notices,
-        issues=issues[:8],
-        rules_version="room-5" if excluded_walls else "room-4",
+        issues=visible_issues,
+        review_targets=targets,
+        rules_version="room-6"
+        if any(i.code in {"COLUMN", "FRAME", "REVEAL", "GLAZING"} for i in issues)
+        else "room-5"
+        if excluded_walls
+        else "room-4",
         edge_sources=edges,
         opening_sources=refs,
         name_source=label,

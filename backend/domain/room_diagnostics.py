@@ -22,21 +22,27 @@ def locate(code: str, geometry: Geometry, walls: list[Wall], grid: float) -> Bou
     return BoundaryIssue(code=code, bounds=Bounds(min=(x, y), max=(u, v)), sources=sorted(sources)[:16])
 
 
-def open_issues(network: Geometry, center: Point, prepared: WallNetwork, walls: list[Wall], grid: float) -> list[BoundaryIssue]:
+def open_issues(
+    network: Geometry, center: Point, prepared: WallNetwork, walls: list[Wall], grid: float, scale: float | None = None
+) -> list[BoundaryIssue]:
     """优先定位点击点附近的共线断口，排除两端都已接入其他墙线的普通间隔。"""
     counts = Counter(point for line in get_parts(network) for point in (line.coords[0], line.coords[-1]))
     free = {p for p, degree in counts.items() if degree == 1}
     # 网格化后直接查找端点，避免缺口数与悬空端点数相乘。
     cells = {(round(x / grid), round(y / grid)) for x, y in free}
+    # 搜索框可能扩大到相邻平面。只提示附近端点，避免把两栋平面之间的留白当作门洞。
+    radius = 8000 / scale if scale else float("inf")
+    origin = center.coords[0]
     gaps = []
     for issue in prepared.gaps:
         ends = (issue.bounds.min, issue.bounds.max)
-        if any((floor(x / grid + 0.5), floor(y / grid + 0.5)) in cells for x, y in ends):
+        if issue.width_mm is not None and issue.width_mm > 6000:
+            continue
+        if any(dist(origin, (x, y)) <= radius and (floor(x / grid + 0.5), floor(y / grid + 0.5)) in cells for x, y in ends):
             gaps.append(issue)
     if gaps:
         return sorted(gaps, key=lambda item: center.distance(LineString([item.bounds.min, item.bounds.max])))[:8]
-    origin = center.coords[0]
-    closest = sorted(free, key=lambda p: (dist(origin, p), p))[:8]
+    closest = sorted((p for p in free if dist(origin, p) <= radius), key=lambda p: (dist(origin, p), p))[:8]
     return [locate("ENDPOINT", Point(p), walls, grid) for p in closest]
 
 

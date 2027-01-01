@@ -100,10 +100,22 @@ class Wall(BaseModel):
 class BoundaryIssue(BaseModel):
     """在原图坐标中定位需要核对的局部证据，不作为可保存的房间边界。"""
 
-    code: Literal["GAP", "ENDPOINT", "INNER_RING", "PARTITION", "LABELS", "SWING", "JUNCTION", "CONFLICT"] = Field(description="边界复核原因码")
+    code: Literal[
+        "GAP", "ENDPOINT", "INNER_RING", "PARTITION", "LABELS", "SWING", "JUNCTION", "CONFLICT", "COLUMN", "FRAME", "REVEAL", "GLAZING", "SEAM"
+    ] = Field(description="边界复核原因码")
     bounds: Bounds = Field(description="原图异常或修复位置的包围盒，单个端点可退化为点")
     sources: list[str] = Field(max_length=16, description="相关墙线、文字或门窗的实例路径，最多十六项")
+    label: str | None = Field(default=None, description="多房名冲突时的原图文字，仅供核对")
     width_mm: float | None = Field(default=None, description="已标定缺口或接缝的宽度，单位毫米")
+
+
+class ReviewTarget(BaseModel):
+    """可在当前主图内独立定位的几何疑点，不代表模型结论或排除建议。"""
+
+    source: WallSource = Field(description="原图完整实例路径，保留图块层级")
+    code: Literal["INNER_RING"] = Field(default="INNER_RING", description="几何疑点类型，首期为单实例内部闭环")
+    bounds: Bounds = Field(description="该内环在原图坐标中的定位范围")
+    size_mm: tuple[float, float] = Field(description="图元轴对齐包围盒的宽度与高度，单位毫米")
 
 
 class RoomResult(BaseModel):
@@ -121,4 +133,5 @@ class RoomResult(BaseModel):
     to_source: tuple[float, float, float] | None = Field(description="还原到源图坐标的统一缩放系数及横纵平移量")
     notices: list[str] = Field(description="单位、边界或识别范围相关提示码")
     issues: list[BoundaryIssue] = Field(default_factory=list, max_length=8, description="按位置列出的边界复核项，历史记录默认为空")
+    review_targets: list[ReviewTarget] = Field(default_factory=list, max_length=8, description="可独立定位的复核对象，历史快照及证据不足时为空")
     rules_version: str = Field(default="room-1", description="识别和容差规则版本")

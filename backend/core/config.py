@@ -2,11 +2,73 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import AliasChoices, AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+Provider = Literal["openai", "deepseek"]
+
+
+class ModelSettings(BaseModel):
+    """一次调用绑定的提供方配置，使用独立快照，避免跨网关混用凭据。"""
+
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True, extra="forbid")
+
+    provider: Provider = Field(description="模型提供方，决定接口协议与结构化输出策略")
+    model: str = Field(min_length=1, pattern=r"^\S+$", description="请求时发送的模型名称或网关路由名")
+    base_url: AnyHttpUrl = Field(description="该提供方的接口根地址，包含必要的版本路径")
+    api_key: SecretStr = Field(repr=False, min_length=1, description="仅用于当前网关的访问凭据")
+    timeout_seconds: int = Field(default=60, ge=1, le=180, description="模型请求超时秒数")
+
+    @model_validator(mode="after")
+    def validate_endpoint(self) -> Self:
+        """排除嵌入凭据或附加查询参数的地址，拒绝空白令牌。"""
+        url = self.base_url
+        if url.username or url.password or url.query or url.fragment or not self.api_key.get_secret_value().strip():
+            raise ValueError("Invalid model endpoint or credentials.")
+        return self
+
+
+class AISettings(BaseSettings):
+    """按需加载模型路由，未启用模型时几何识别无需任何网关凭据。"""
+
+    model_config = SettingsConfigDict(
+        env_file=ROOT / ".env",
+        env_file_encoding="utf-8-sig",
+        env_ignore_empty=True,
+        extra="ignore",
+        hide_input_in_errors=True,
+        populate_by_name=True,
+    )
+
+    ai_provider: Provider = Field(default="openai", description="当前选用的模型提供方")
+    ai_timeout_seconds: int = Field(
+        default=60, ge=1, le=180, validation_alias=AliasChoices("AI_TIMEOUT_SECONDS", "VISION_TIMEOUT_SECONDS"), description="模型请求超时秒数"
+    )
+    ai_openai_model: str = Field(
+        default="gpt-6.3-astra", validation_alias=AliasChoices("AI_OPENAI_MODEL", "VISION_MODEL"), description="OpenAI 模型名称"
+    )
+    ai_openai_base_url: str = Field(default="", description="OpenAI 接口根地址，选用时必填")
+    ai_openai_api_key: SecretStr = Field(default=SecretStr(""), repr=False, description="OpenAI 网关凭据，选用时必填")
+    vision_base_url: str = Field(default="", description="旧版视觉验证的 OpenAI 接口地址，仅与旧版密钥配对使用")
+    vision_api_key: SecretStr = Field(default=SecretStr(""), repr=False, description="旧版视觉验证的访问凭据，仅与旧版地址配对使用")
+    ai_deepseek_model: str = Field(default="deepseek-v4-pro", description="DeepSeek 模型或本地网关路由名")
+    ai_deepseek_base_url: str = Field(default="", description="DeepSeek 接口根地址，选用时必填")
+    ai_deepseek_api_key: SecretStr = Field(default=SecretStr(""), repr=False, description="DeepSeek 网关凭据，选用时必填")
+
+    def resolve(self) -> ModelSettings:
+        """只校验已选配置，不跨提供方回退地址或令牌。"""
+        if self.ai_provider == "openai":
+            model, url, key = self.ai_openai_model, self.ai_openai_base_url, self.ai_openai_api_key
+            # 只有两项新配置均未填写时才沿用旧配置，避免新地址收到旧网关密钥。
+            if not url and not key.get_secret_value():
+                url, key = self.vision_base_url, self.vision_api_key
+        else:
+            model, url, key = self.ai_deepseek_model, self.ai_deepseek_base_url, self.ai_deepseek_api_key
+        return ModelSettings(provider=self.ai_provider, model=model, base_url=url, api_key=key, timeout_seconds=self.ai_timeout_seconds)
 
 
 class CadToolSettings(BaseSettings):
@@ -32,9 +94,7 @@ class Settings(CadToolSettings):
     web_port: int = Field(default=5173, ge=1, le=65535, description="前端开发服务器监听端口")
 
     # ========= 项目资料 =========
-    file_storage_root: Path = Field(
-        default=ROOT / "data" / "projects", description="项目原件目录，相对路径从项目根目录解析"
-    )
+    file_storage_root: Path = Field(default=ROOT / "data" / "projects", description="项目原件目录，相对路径从项目根目录解析")
     max_upload_mb: int = Field(default=100, gt=0, description="单个项目文件大小上限，单位为 MiB")
     cad_project_font_mb: int = Field(default=256, ge=1, description="每个项目共享字体库容量上限，单位为 MiB")
     cad_personal_font_mb: int = Field(default=256, ge=1, description="每位用户个人字体库容量上限，单位为 MiB")

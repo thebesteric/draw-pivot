@@ -34,9 +34,10 @@ export interface RoomShape {
 
 /** 只读复核项，坐标与实例路径均来自当前主图。 */
 export interface BoundaryIssue {
-  code: 'GAP' | 'ENDPOINT' | 'INNER_RING' | 'PARTITION' | 'LABELS' | 'SWING' | 'JUNCTION' | 'CONFLICT'
+  code: 'GAP' | 'ENDPOINT' | 'INNER_RING' | 'PARTITION' | 'LABELS' | 'SWING' | 'JUNCTION' | 'CONFLICT' | 'COLUMN' | 'FRAME' | 'REVEAL' | 'GLAZING' | 'SEAM'
   bounds: Bounds
   sources: string[]
+  label?: string | null
   width_mm: number | null
 }
 
@@ -45,6 +46,14 @@ export interface RoomWall {
   start: Point
   end: Point
   source: string
+}
+
+/** 单个内环的可定位原图证据，不表示应当排除。 */
+export interface ReviewTarget {
+  source: string
+  code: 'INNER_RING'
+  bounds: Bounds
+  size_mm: [number, number]
 }
 
 /** 服务器计算的几何与来源，不能用校正表单覆盖。 */
@@ -57,6 +66,7 @@ export interface RoomResult {
   excluded_walls?: RoomWall[]
   notices: string[]
   issues?: BoundaryIssue[]
+  review_targets?: ReviewTarget[]
   edge_sources: string[][]
   opening_sources: string[][]
   name_source: string | null
@@ -144,12 +154,16 @@ export interface BatchItem {
   shape: RoomShape | null
   area_mm2: number | null
   reason: string | null
+  label_hints: string[]
+  checks: BoundaryIssue['code'][]
+  review_sources?: string[]
 }
 
 /** 只读扫描结果，包含未能完整处理的提示。 */
 export interface BatchResult {
   selection: Bounds
   items: BatchItem[]
+  review_targets?: Record<string, ReviewTarget>
   existing_count: number
   truncated: boolean
 }

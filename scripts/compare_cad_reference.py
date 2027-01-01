@@ -5,7 +5,6 @@ import hashlib
 import itertools
 import json
 import math
-import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -13,43 +12,15 @@ import numpy as np
 import pymupdf
 from shapely import LineString, Polygon, STRtree, contains_xy, distance, get_coordinates, linestrings, make_valid, points, union_all
 
-DWG = "4c5eb17280618482815bfb4afef5163816cf303c70b3b2b3f3a2596538b0884f"
+from scripts.cad_reference import DWG, bezier, sample
+
 PDF = "28e109f00caf26fb22c6a0492411d194158c56524712e53c685f5bf4a209f556"
 LIMIT_PT = 0.03
-NUMBER = re.compile(r"[MLCQ]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
 def paper(x, y):
     """沿用图框 C3B3 和 F9A0 全局配准，禁止对局部对象重新拟合。"""
     return 2.26 + (x - 360170.822764) * 0.004781555797, 125.24 + (40439.474068 - y) * 0.004781600833
-
-
-def bezier(control, steps):
-    """均匀取参数样点，保留两端，支持直线、二次和三次贝塞尔。"""
-    degree = len(control) - 1
-    for k in range(steps + 1):
-        t = k / steps
-        weights = [math.comb(degree, i) * t**i * (1 - t) ** (degree - i) for i in range(degree + 1)]
-        yield tuple(sum(v * w for v, w in zip(axis, weights, strict=True)) for axis in zip(*control, strict=True))
-
-
-def sample(path, steps=8):
-    """只读项目渲染器的绝对坐标路径，分离移动指令，避免跨子路径补线。"""
-    tokens = NUMBER.findall(path)
-    i, cmd, last = 0, "M", None
-    while i < len(tokens):
-        if tokens[i] in ("M", "L", "Q", "C"):
-            cmd = tokens[i]
-            i += 1
-        size = {"M": 2, "L": 2, "C": 6, "Q": 4}[cmd]
-        values = list(map(float, tokens[i : i + size]))
-        control = list(zip(values[::2], values[1::2], strict=True))
-        i += size
-        if cmd != "M":
-            yield from bezier([last, *control], steps)
-        else:
-            cmd = "L"
-        last = control[-1]
 
 
 def reference(page):

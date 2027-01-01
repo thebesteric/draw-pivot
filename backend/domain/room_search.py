@@ -23,7 +23,7 @@ def search_room(request: RoomPoint, collect: Callable[[RoomScope], Evidence], re
         evidence = collect(scope)
         if request.excluded_sources:
             # 近距离搜索可能尚未覆盖待排除图元。按当前可见实例过滤，最终范围必须能验证整份清单。
-            sources = matching_sources(scope, evidence, set(request.excluded_sources))
+            sources = matching_sources(scope, evidence.connected(scale, request.excluded_sources), set(request.excluded_sources))
             scope.excluded_sources = [key for key in request.excluded_sources if key in sources]
         result = analyze(scope, evidence)
         if ("OPEN_BOUNDARY" not in result.notices or radius == RADII_MM[-1]) and scope.excluded_sources != request.excluded_sources:

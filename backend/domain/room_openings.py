@@ -18,6 +18,9 @@ class Symbol:
     parts: tuple[str, ...] = ()
     hinge: Point | None = None
     layer: str = ""
+    primitive: str = ""
+    frame_axis: int | None = None
+    proof: Literal["FRAME", "SWING", "GLAZING"] | None = None
 
     @property
     def sources(self) -> tuple[str, ...]:
@@ -45,7 +48,10 @@ def resolve_gap(gap: Bounds, axis: int, symbols: list[Symbol], distance: float, 
     related = set()
     kinds = set()
     matched = set()
+    proof = None
     for symbol in symbols:
+        if symbol.frame_axis is not None and symbol.frame_axis != axis:
+            continue
         if symbol.hinge and not calibrated:
             continue
         lo, hi = symbol.bounds.min, symbol.bounds.max
@@ -57,6 +63,10 @@ def resolve_gap(gap: Bounds, axis: int, symbols: list[Symbol], distance: float, 
         kinds.add(symbol.kind)
         if abs(lo[axis] - start) <= distance and abs(hi[axis] - end) <= distance:
             matched.update(symbol.sources)
+            if symbol.primitive == "FRAME":
+                proof = "FRAME"
+            elif symbol.hinge:
+                proof = "SWING"
             continue
         parent = symbol.source.rpartition("/")[0]
         if symbol.hinge:
@@ -72,16 +82,22 @@ def resolve_gap(gap: Bounds, axis: int, symbols: list[Symbol], distance: float, 
     for (_, _, swing), group in groups.items():
         if len(group) < 2 or (swing is not None and len(group) != 2):
             continue
-        # 只接受首尾相接的完整投影，不能用多段的外包框跨过中间空白。
+        # 重叠或重复的同块窗框可组成连续投影，门扇则仍要求首尾准确相接。
         cursor = start
+        rail = all(s.kind == "window" and s.primitive == "LINE" and s.bounds.max[other] - s.bounds.min[other] <= distance for s in group)
         for symbol in sorted(group, key=lambda part: part.bounds.min[axis]):
-            if abs(symbol.bounds.min[axis] - cursor) > distance:
+            delta = symbol.bounds.min[axis] - cursor
+            if delta > distance or (delta < -distance and not rail):
                 break
-            cursor = symbol.bounds.max[axis]
+            cursor = max(cursor, symbol.bounds.max[axis])
         else:
             if abs(cursor - end) <= distance:
                 matched.update(source for part in group for source in part.sources)
+                if swing is not None:
+                    proof = "SWING"
+                elif rail and not proof:
+                    proof = "GLAZING"
     if not matched:
         return None, sorted(related)
     source, *parts = sorted(matched)
-    return Symbol(kinds.pop(), gap, source, tuple(parts)), sorted(related)
+    return Symbol(kinds.pop(), gap, source, tuple(parts), proof=proof), sorted(related)

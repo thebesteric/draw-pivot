@@ -10,7 +10,7 @@ from shapely import Polygon, STRtree, box, get_parts, line_merge
 from shapely.ops import polygonize
 
 from backend.domain.cad import Bounds
-from backend.domain.room import DrawingBasis, Point, RoomPoint, RoomScope, RoomShape
+from backend.domain.room import DrawingBasis, Point, ReviewTarget, RoomPoint, RoomScope, RoomShape
 from backend.domain.room_recognition import Evidence, RoomError, scale_for, wall_geometry
 from backend.domain.room_search import search_room
 from backend.domain.room_walls import WallTolerance, prepare_walls
@@ -45,6 +45,9 @@ class BatchItem(BaseModel):
     name: str = Field(description="候选房名或待复核文字，缺失时为空字符串")
     shape: RoomShape | None = Field(default=None, description="单间核验通过的轮廓与门窗，未闭合时为空")
     area_mm2: float | None = Field(default=None, description="识别净面积，单位平方毫米，未识别时为空")
+    label_hints: list[str] = Field(default_factory=list, description="边界中相互冲突的房名原文，不自动认定其中任意一个")
+    checks: list[str] = Field(default_factory=list, description="候选轮廓实际采用的墙柱、门窗或接缝线索，详情在单间复核中读取")
+    review_sources: list[str] = Field(default_factory=list, max_length=8, description="指向本轮复核对象的完整实例路径，未关联时为空")
     reason: str | None = Field(default=None, description="待复核原因码，普通候选为空")
 
 
@@ -53,6 +56,7 @@ class BatchResult(BaseModel):
 
     selection: Bounds = Field(description="实际扫描的源图范围")
     items: list[BatchItem] = Field(default_factory=list, description="按区域去重的候选及待复核项")
+    review_targets: dict[str, ReviewTarget] = Field(default_factory=dict, description="仅在当前主图和分组的本次扫描内按实例路径去重的复核对象")
     existing_count: int = Field(default=0, description="同楼层同方案内跳过的已确认房间数")
     truncated: bool = Field(default=False, description="是否因资源限制未能完整扫描")
 
@@ -72,7 +76,7 @@ def discover(scope: RoomScope, collect: Callable[[RoomScope], Evidence], scale: 
     region = box(*scope.selection.min, *scope.selection.max)
     tolerance = WallTolerance.for_scope(scope, scale)
     try:
-        evidence = collect(scope)
+        evidence = collect(scope).connected(scale, [])
         prepared = prepare_walls(evidence.walls, evidence.symbols, tolerance)
         network = wall_geometry(prepared, tolerance)
     except RoomError as exc:
@@ -182,6 +186,7 @@ def scan_rooms(
         seen.add(key)
         seeds.add(probe.seed)
         item = BatchItem(seed=probe.seed, bounds=bounds_of(probe.region.intersection(window)), name=probe.name)
+        targets = []
         try:
             if probe.dense:
                 raise RoomError("ROOM_TOO_DENSE")
@@ -194,6 +199,10 @@ def scan_rooms(
             item.reason = "ROOM_TOO_DENSE"
         else:
             if not single.shape.boundary:
+                targets = single.review_targets
+                item.label_hints = [issue.label for issue in single.issues if issue.label]
+                if item.label_hints:
+                    item.name = ""
                 item.reason = next((code for code in single.notices if code.startswith("POINT_")), "COMPLEX_BOUNDARY")
             else:
                 face = Polygon(single.shape.boundary)
@@ -202,6 +211,7 @@ def scan_rooms(
                     continue
                 found.add(signature)
                 item.bounds = bounds_of(face)
+                item.checks = list(dict.fromkeys(i.code for i in single.issues))
                 item.shape, item.area_mm2, item.name = single.shape, single.area_mm2, single.shape.name
                 # 共墙不算相交。仅跳过几乎完全一致的轮廓，人工改过的相邻边界不能静默合并。
                 for index in tree.query(face):
@@ -220,6 +230,10 @@ def scan_rooms(
         if len(matches) and not probe.dense:
             skipped.update(matches)
         else:
+            # 跳过已确认区域后再登记实例。多个定位点共享同一复核目标，各自的种子及冲突原因保持独立。
+            for target in targets:
+                result.review_targets.setdefault(target.source, target)
+                item.review_sources.append(target.source)
             result.items.append(item)
     result.existing_count = len(skipped)
     return result

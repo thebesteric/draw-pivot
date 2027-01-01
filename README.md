@@ -119,6 +119,13 @@ uv run --locked python -m scripts.install_libredwg
 
 可用[共墙样图](backend/tests/fixtures/room_partition.dwg)按毫米复测。整图应出现会议室 20 m²、办公室 16 m² 和一处未闭合区域。
 
+#### 墙体与门窗闭合复核
+
+- 输入源图单位或标定已知直线后，在「批量识别」查看候选的核对提示。点「校正」后可逐项定位墙柱、门框、窗框和侧壁证据，核对来源图元、洞宽与房间净面积。单间点选和框选使用相同规则。
+- 柱边向室内凸出时沿真实柱边转折。厚墙开口若两侧墙面和门洞侧壁证据完整，采用房间一侧的墙面计算净面积，门槛部分可能不再计入。
+- 门窗类型冲突、内部隔墙不完整或同时出现多个房名时，请对照原图核查。系统保留可定位的线索，允许逐间修改或暂缓。原始 DWG 和已确认快照不会因重新扫描发生变化。
+- 运行 `uv run pytest backend/tests/test_room_closure.py -q` 验证已知尺寸和拒绝场景，详见[真实图纸复测](docs/room-reference-validation.md#墙柱与门窗闭合复测)。
+
 #### 平面分区与图名复核
 
 - 查看「图名待核对」及下拉列表中的重名、缺图名、归属待核提示。不同位置的同名平面会保留各自编号。点「定位原文」核对原图，点「查看范围」回到对应平面。
@@ -293,6 +300,28 @@ uv run python -X utf8 -m scripts.verify_room_accuracy
 ### 真实图纸识别与校正对照
 
 [包厢对照记录](docs/room-reference-validation.md)列出两间房的点选、框选及复核描边差异。持有同版原件时可按[运行方式](docs/room-reference-validation.md#运行方式)离线复测。本版小包厢的 `4E46` 已确认为茶几，复核净面积不扣减。离线复测不保存到项目。
+
+### 局部线稿视觉验证
+
+普通预览和房间识别无需模型凭据。批量清单出现“定位内环”时，可直接查看图元和尺寸。此操作只改变视野。
+
+[模型工厂](docs/architecture.md#模型创建与复用)使用项目根目录 [.env.example](.env.example) 中的配置项。将选用提供方的接口根地址和密钥填入本机 `.env` 或通过环境变量注入。两套配置可同时保留，通过 `AI_PROVIDER` 切换，新建模型时生效。
+
+| AI_PROVIDER | 模型配置 | 地址配置 | 密钥配置 |
+| --- | --- | --- | --- |
+| `openai` | `AI_OPENAI_MODEL` | `AI_OPENAI_BASE_URL` | `AI_OPENAI_API_KEY` |
+| `deepseek` | `AI_DEEPSEEK_MODEL` | `AI_DEEPSEEK_BASE_URL` | `AI_DEEPSEEK_API_KEY` |
+
+`AI_TIMEOUT_SECONDS` 默认 60 秒。OpenAI 新地址和新密钥均为空时允许沿用旧版 `VISION_BASE_URL` 与 `VISION_API_KEY`。旧版模型和超时配置继续兼容。使用 `--codex-config` 时会显式覆盖环境配置并选用 TOML 对应的 OpenAI Responses 网关。
+
+```powershell
+# 默认离线，只生成三张合成对照图
+uv run --no-sync --with pillow python -m scripts.verify_room_vision --output-dir .\tmp\vision-controls
+# 使用所选提供方联网，输出仅写入指定目录
+uv run --no-sync --with pillow python -m scripts.verify_room_vision --output-dir .\tmp\vision-live --live
+```
+
+默认要求 HTTPS，使用已确认的明文网关时需额外添加 `--allow-http`。详见[各提供方复测记录](docs/room-vision-validation.md#双提供方模型工厂复测)。
 
 ### 浏览器回归测试
 

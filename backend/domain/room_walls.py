@@ -8,6 +8,7 @@ from shapely import LineString
 
 from backend.domain.cad import Bounds
 from backend.domain.room import BoundaryIssue, RoomScope, Wall
+from backend.domain.room_frames import frame_symbols, opposite_opening
 from backend.domain.room_openings import Symbol, resolve_gap
 
 MAX_GAP_MM = 1.0
@@ -100,7 +101,9 @@ def prepare_walls(walls: list[Wall], symbols: list[Symbol], tolerance: WallToler
     groups = defaultdict(list)
     segments = []
     network = WallNetwork()
-    inferred = {symbol.source for symbol in symbols if symbol.hinge}
+    frames = frame_symbols(symbols, tolerance.distance) if tolerance.gap else []
+    unresolved = []
+    symbols = [*symbols, *frames]
     used = set()
     for index, wall in enumerate(walls):
         a, b = wall.start, wall.end
@@ -128,6 +131,14 @@ def prepare_walls(walls: list[Wall], symbols: list[Symbol], tolerance: WallToler
             if gap > 0 and tolerance.cell(left) != tolerance.cell(end):
                 if gap <= tolerance.gap:
                     network.repaired = True
+                    network.checks.append(
+                        BoundaryIssue(
+                            code="SEAM",
+                            bounds=span(axis, level, end, left),
+                            sources=list(dict.fromkeys([walls[last].source, walls[index].source])),
+                            width_mm=gap / tolerance.distance,
+                        )
+                    )
                 else:
                     bounds = span(axis, level, end, left)
                     opening, related = resolve_gap(bounds, axis, symbols, tolerance.distance, bool(tolerance.gap))
@@ -136,12 +147,13 @@ def prepare_walls(walls: list[Wall], symbols: list[Symbol], tolerance: WallToler
                         code = "CONFLICT" if related else "GAP"
                         sources = list(dict.fromkeys([walls[last].source, walls[index].source, *related]))
                         network.gaps.append(BoundaryIssue(code=code, bounds=bounds, sources=sources[:16], width_mm=width))
+                        unresolved.append((network.gaps[-1], related))
                         merged.append((start, end, first))
                         start, end, first = left, right, index
                         last = index
                         continue
-                    if inferred.intersection(opening.sources):
-                        network.checks.append(BoundaryIssue(code="SWING", bounds=bounds, sources=list(opening.sources[:16]), width_mm=width))
+                    if opening.proof:
+                        network.checks.append(BoundaryIssue(code=opening.proof, bounds=bounds, sources=list(opening.sources[:16]), width_mm=width))
                     used.update(opening.sources)
                     network.symbols.append(opening)
             if right > end:
@@ -157,6 +169,24 @@ def prepare_walls(walls: list[Wall], symbols: list[Symbol], tolerance: WallToler
             segments.append((index, LineString(points)))
     segments.sort(key=lambda item: item[0])
     network.lines = [line for _, line in segments]
+    if tolerance.gap:
+        # 只从已确证的开启弧和完整门框向对面投影，补线不得参与下一轮推断。
+        verified = [s for s in network.symbols if s.proof in {"SWING", "FRAME"}]
+        pending = []
+        for issue, related in unresolved:
+            match = opposite_opening(issue, verified, walls, tolerance.distance)
+            if not match:
+                pending.append(issue)
+                continue
+            opening, check = match
+            # 若对侧还存在独立的其他门窗符号，交给人工确认。
+            if set(related).difference(opening.sources):
+                pending.append(issue)
+                continue
+            network.lines.append(LineString([issue.bounds.min, issue.bounds.max]))
+            network.checks.append(check)
+            network.symbols.append(opening)
+        network.gaps = pending
     # 原图已有连续墙边的普通门窗仍允许标注。未能对齐缺口的几何假设绝不直接生成洞口。
-    network.symbols.extend(symbol for symbol in symbols if not symbol.hinge and symbol.source not in used)
+    network.symbols.extend(symbol for symbol in symbols if not symbol.hinge and symbol.primitive != "FRAME" and symbol.source not in used)
     return network

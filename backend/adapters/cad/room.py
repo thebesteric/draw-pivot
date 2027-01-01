@@ -11,8 +11,9 @@ from shapely import STRtree, box, linestrings
 from backend.adapters.cad.room_swing import swing_symbols
 from backend.domain.cad import Bounds
 from backend.domain.room import Point, RoomScope, Wall
+from backend.domain.room_columns import Column
 from backend.domain.room_plans import MAX_SEGMENTS, PlanEvidence, PlanTitle
-from backend.domain.room_recognition import Evidence, RoomError, Symbol
+from backend.domain.room_recognition import MAX_WALLS, Evidence, RoomError, Symbol
 from backend.schemas.cad import CadPreview, SvgEntity
 
 WALL = re.compile(r"WALL|墙|隔断|(?:^|[-_ .])(?:PARTITION|PARTN)(?:$|[-_ .])", re.IGNORECASE)
@@ -22,7 +23,8 @@ IGNORE = re.compile(r"家具|标注|尺寸|门牌|编号|FURN|(?:^|[-_ .])(?:TEX
 LABEL = re.compile(r"ROOM|NOTE|房名|房间|名称|空间|文字", re.IGNORECASE)
 MEASURE = re.compile(r"^[\d\s.,/×x+°±㎡²-]+$|轴号|标高|详见|平面图|天花图|剖面图")
 PLAN_TITLE = re.compile(r"平面(?:布置|布局|方案)?图|平面布置|FLOOR[ -]?PLAN", re.IGNORECASE)
-LIMIT = 800
+COLUMN = re.compile(r"(?:^|[-_ .])(?:COLUMN|COL)(?:$|[-_ .])|结构柱|混凝土柱|^柱$", re.IGNORECASE)
+LIMIT = MAX_WALLS
 ROOM_NAME = re.compile(r"厅|室|房|间|区|厨房|卫生间|卧|阳台|走廊|书房|包厢")
 
 
@@ -54,7 +56,7 @@ class RoomLabel:
     source: str
 
 
-def classify(entity: SvgEntity, layers: tuple[str, ...] = ()) -> WallPath | RoomLabel | Symbol | Literal["curve"] | None:
+def classify(entity: SvgEntity, layers: tuple[str, ...] = ()) -> WallPath | Column | RoomLabel | Symbol | Literal["curve"] | None:
     """只收录与房间相关的可见实体，避免把门窗符号或曲线控制点当作墙线。"""
     layer = entity.layer
     if entity.text:
@@ -69,7 +71,18 @@ def classify(entity: SvgEntity, layers: tuple[str, ...] = ()) -> WallPath | Room
         layer = next((name for name in layers if not IGNORE.search(name) and (DOOR.search(name) or WINDOW.search(name))), layer)
     if DOOR.search(layer) or WINDOW.search(layer):
         kind = "window" if WINDOW.search(layer) and not DOOR.search(layer) else "door"
-        return Symbol(kind, entity.bounds, entity.id, layer=layer)
+        return Symbol(kind, entity.bounds, entity.id, layer=layer, primitive=entity.kind)
+    elif COLUMN.search(layer):
+        # 柱轮廓作为独立证据保存，不参与整图墙线分区，也不能把家具或柱标注当结构柱。
+        if (
+            entity.kind in {"LWPOLYLINE", "POLYLINE"}
+            and entity.path.startswith("M")
+            and len(entity.path) < 1024
+            and not any(c in entity.path[1:] for c in "MCQ")
+        ):
+            points = tuple((float(x), float(y)) for x, y in (pair.split(",") for pair in entity.path[1:].replace("L", " ").split()))
+            if len(points) == 5 and points[0] == points[-1]:
+                return Column(entity.id, points)
     elif WALL.search(layer):
         if entity.kind in {"ARC", "SPLINE", "CIRCLE", "ELLIPSE"}:
             return "curve"
@@ -165,6 +178,10 @@ class RoomIndex:
             record = self._records[index]
             if isinstance(record, WallPath):
                 record.append_to(scope.selection, evidence.walls)
+            elif isinstance(record, Column):
+                evidence.columns.append(record)
+                if len(evidence.columns) * 4 > LIMIT:
+                    raise RoomError("ROOM_TOO_DENSE")
             elif isinstance(record, Symbol):
                 evidence.symbols.append(replace(record, bounds=record.bounds.model_copy()))
             elif isinstance(record, RoomLabel):

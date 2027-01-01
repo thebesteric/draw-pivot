@@ -78,6 +78,11 @@ const issueLabels: Record<BoundaryIssue['code'], string> = {
   GAP: '疑似墙线缺口，请核对门窗或描边',
   ENDPOINT: '悬空端点，请核对相邻墙线',
   SWING: '按门扇推断门洞，请核对宽度',
+  GLAZING: '按同块连续窗框线补全，请核对窗宽',
+  SEAM: '已连接共线微缝，请核对两端墙线',
+  COLUMN: '按相接柱边闭合，请核对柱位及净面积',
+  FRAME: '按同一图块的边框与开启弧补全，请核对洞口',
+  REVEAL: '按对侧洞口和两条侧壁补全，请核对内侧边界和洞宽',
   JUNCTION: '已对齐微小接缝，请核对墙角',
   CONFLICT: '门窗证据不匹配，请手动核对',
 }
@@ -435,7 +440,7 @@ onBeforeUnmount(() => abort.abort())
       <div v-if="inspected && (review || inspected.issues?.length)" class="issues">
         <strong>{{ review ? '本次点选待核对' : '原图复核' }}</strong>
         <div v-for="(issue, i) in inspected.issues" :key="i" class="issue">
-          <span>{{ issueLabels[issue.code] }}<template v-if="issue.width_mm != null"> · {{ +issue.width_mm.toPrecision(5) }} mm</template></span>
+          <span>{{ issueLabels[issue.code] }}<template v-if="issue.label"> · {{ issue.label }}</template><template v-if="issue.width_mm != null"> · {{ +issue.width_mm.toPrecision(5) }} mm</template></span>
           <button :disabled="busy" @click="locate(issue)">定位</button>
           <small v-if="issue.sources.length">图元 {{ issue.sources.join('、') }}</small>
           <div v-if="editable && (issue.code === 'INNER_RING' || issue.code === 'PARTITION')" class="source-actions">
