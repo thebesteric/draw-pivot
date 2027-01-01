@@ -1,13 +1,14 @@
 """在分析副本上规范直墙、合并共线区间并处理有证据的洞口。"""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import floor
 
 from shapely import LineString
 
 from backend.domain.cad import Bounds
-from backend.domain.room import RoomScope, Wall
+from backend.domain.room import BoundaryIssue, RoomScope, Wall
+from backend.domain.room_openings import Symbol, resolve_gap
 
 MAX_GAP_MM = 1.0
 
@@ -33,25 +34,74 @@ class WallTolerance:
         return cls(0.001 / scale, 1 / scale, MAX_GAP_MM / scale)
 
 
-def matches_opening(axis: int, level: float, start: float, end: float, symbols: list[Bounds], distance: float) -> bool:
-    """符号需穿过墙线、对齐缺口两端且沿墙跨度足够，防止把垂直门扇当洞口。"""
-    other = 1 - axis
-    for bounds in symbols:
-        lo, hi = bounds.min, bounds.max
-        if not lo[other] - distance <= level <= hi[other] + distance:
-            continue
-        if hi[axis] - lo[axis] <= distance or hi[axis] - lo[axis] + distance < hi[other] - lo[other]:
-            continue
-        if abs(lo[axis] - start) <= distance and abs(hi[axis] - end) <= distance:
-            return True
-    return False
+@dataclass
+class WallNetwork:
+    """记录本次构面的分析线、已验证洞口及待定位的异常，原始证据保持不变。"""
+
+    lines: list[LineString] = field(default_factory=list)
+    repaired: bool = False
+    symbols: list[Symbol] = field(default_factory=list)
+    gaps: list[BoundaryIssue] = field(default_factory=list)
+    checks: list[BoundaryIssue] = field(default_factory=list)
 
 
-def prepare_walls(walls: list[Wall], symbols: list[Bounds], tolerance: WallTolerance) -> tuple[list[LineString], bool]:
+def span(axis: int, level: float, left: float, right: float) -> Bounds:
+    """把沿墙区间转换为源图中的水平或垂直线段。"""
+    if axis == 0:
+        return Bounds(min=(left, level), max=(right, level))
+    return Bounds(min=(level, left), max=(level, right))
+
+
+def align_junctions(groups, walls: list[Wall], tolerance: WallTolerance, network: WallNetwork) -> None:
+    """仅向外延伸至唯一的垂直墙段内部，最多十个数值网格，不连接偏移墙角。"""
+    if not tolerance.gap:
+        return
+    # 先查原始交点再统一应用，避免用第一次补线作为另一次补线的证据。
+    changes = []
+    for (axis, key), intervals in groups.items():
+        level = key * tolerance.grid
+        for i, (left, right, index) in enumerate(intervals):
+            for direction, endpoint in ((-1, left), (1, right)):
+                targets = {}
+                cell = tolerance.cell(endpoint)
+                for step in range(11):
+                    target = cell + direction * step
+                    for a, b, other in groups.get((1 - axis, target), ()):
+                        if a < level < b:
+                            targets[target] = other
+                if len(targets) != 1 or cell in targets:
+                    continue
+                target, other = next(iter(targets.items()))
+                # 用原始交点距离判定上限，不能让量化舍入放宽允差。
+                wall = walls[other]
+                a, b = wall.start, wall.end
+                ratio = (level - a[1 - axis]) / (b[1 - axis] - a[1 - axis])
+                crossing = a[axis] + ratio * (b[axis] - a[axis])
+                value = target * tolerance.grid
+                if not 0 < (crossing - endpoint) * direction <= 10 * tolerance.grid:
+                    continue
+                changes.append((intervals, i, direction, value))
+                bounds = span(axis, level, *sorted((endpoint, value)))
+                network.checks.append(
+                    BoundaryIssue(
+                        code="JUNCTION",
+                        bounds=bounds,
+                        sources=[walls[index].source, walls[other].source],
+                        width_mm=abs(crossing - endpoint) / tolerance.distance,
+                    )
+                )
+    for intervals, i, direction, value in changes:
+        left, right, index = intervals[i]
+        intervals[i] = (value, right, index) if direction < 0 else (left, value, index)
+
+
+def prepare_walls(walls: list[Wall], symbols: list[Symbol], tolerance: WallTolerance) -> WallNetwork:
     """合并水平和垂直的连续区间，保留斜墙交给构面引擎；原始墙线供来源追溯。"""
     groups = defaultdict(list)
     segments = []
-    repaired = False
+    network = WallNetwork()
+    inferred = {symbol.source for symbol in symbols if symbol.hinge}
+    used = set()
     for index, wall in enumerate(walls):
         a, b = wall.start, wall.end
         if a == b:
@@ -66,20 +116,36 @@ def prepare_walls(walls: list[Wall], symbols: list[Bounds], tolerance: WallToler
         left, right = sorted((a[axis], b[axis]))
         groups[axis, level].append((left, right, index))
 
+    align_junctions(groups, walls, tolerance, network)
     for (axis, key), intervals in groups.items():
         level = key * tolerance.grid
         intervals.sort()
         start, end, first = intervals[0]
+        last = first
         merged = []
         for left, right, index in intervals[1:]:
             gap = left - end
             if gap > 0 and tolerance.cell(left) != tolerance.cell(end):
                 if gap <= tolerance.gap:
-                    repaired = True
-                elif not matches_opening(axis, level, end, left, symbols, tolerance.distance):
-                    merged.append((start, end, first))
-                    start, end, first = left, right, index
-                    continue
+                    network.repaired = True
+                else:
+                    bounds = span(axis, level, end, left)
+                    opening, related = resolve_gap(bounds, axis, symbols, tolerance.distance, bool(tolerance.gap))
+                    width = gap / tolerance.distance if tolerance.gap else None
+                    if not opening:
+                        code = "CONFLICT" if related else "GAP"
+                        sources = list(dict.fromkeys([walls[last].source, walls[index].source, *related]))
+                        network.gaps.append(BoundaryIssue(code=code, bounds=bounds, sources=sources[:16], width_mm=width))
+                        merged.append((start, end, first))
+                        start, end, first = left, right, index
+                        last = index
+                        continue
+                    if inferred.intersection(opening.sources):
+                        network.checks.append(BoundaryIssue(code="SWING", bounds=bounds, sources=list(opening.sources[:16]), width_mm=width))
+                    used.update(opening.sources)
+                    network.symbols.append(opening)
+            if right > end:
+                last = index
             end = max(end, right)
             first = min(first, index)
         merged.append((start, end, first))
@@ -90,4 +156,7 @@ def prepare_walls(walls: list[Wall], symbols: list[Bounds], tolerance: WallToler
             points = [(left, level), (right, level)] if axis == 0 else [(level, left), (level, right)]
             segments.append((index, LineString(points)))
     segments.sort(key=lambda item: item[0])
-    return [line for _, line in segments], repaired
+    network.lines = [line for _, line in segments]
+    # 原图已有连续墙边的普通门窗仍允许标注。未能对齐缺口的几何假设绝不直接生成洞口。
+    network.symbols.extend(symbol for symbol in symbols if not symbol.hinge and symbol.source not in used)
+    return network

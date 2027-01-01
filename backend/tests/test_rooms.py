@@ -249,3 +249,138 @@ async def check_upgrade():
             assert not await conn.run_sync(lambda c: inspect(c).get_unique_constraints("b_project_rooms"))
     finally:
         await engine.dispose()
+
+
+@requires_db
+def test_room_exclusion_api(tmp_path, monkeypatch):
+    """在隔离项目中验证点选、框选、确认保存与撤销的图元隔离。"""
+    monkeypatch.setenv("FILE_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CAD_CACHE_DIR", str(tmp_path / "cache"))
+    get_settings.cache_clear()
+    asyncio.run(check_room_exclusions(monkeypatch))
+
+
+async def check_room_exclusions(monkeypatch):
+    """使用米制内环和真实接口校验来源、权限、快照与并发版本。"""
+    async with project_api(monkeypatch) as (owner, other, _, _):
+        pid = (await owner.post(PROJECTS, json={"name": "排除图元"})).json()["data"]["id"]
+        base = f"{PROJECTS}/{pid}/files"
+        content = (FIXTURES / "room_metric.dwg").read_bytes()
+        uploaded = await owner.post(base, files={"file": ("room_metric.dwg", content)}, data={"category": "main_dwg"})
+        url = base + "/" + uploaded.json()["data"]["id"] + "/rooms"
+        point = {"sha256": hashlib.sha256(content).hexdigest(), "point": [415, 20], "unit": "m"}
+        endpoint = url + "/recognize-point"
+        raw = (await owner.post(endpoint, json=point)).json()["data"]
+        assert raw["issues"][0]["sources"] == ["3C"] and raw["area_mm2"] is None
+        excluded = {**point, "excluded_sources": ["3C"]}
+        assert (await other.post(endpoint, json=excluded)).status_code == 404
+        assert (await owner.post(endpoint, json={**excluded, "sha256": "b" * 64})).status_code == 409
+        invalid = await owner.post(endpoint, json={**point, "excluded_sources": ["bad"]})
+        assert invalid.json()["data"]["code"] == "ROOM_EXCLUSION"
+        assert (await owner.post(endpoint, json={**point, "excluded_sources": ["3C", "3C"]})).status_code == 422
+        candidate = (await owner.post(endpoint, json=excluded)).json()["data"]
+        assert candidate["area_mm2"] == pytest.approx(24_000_000)
+        assert len(candidate["excluded_walls"]) == 4
+        assert all(w["source"] == "3B" for w in candidate["walls"])
+        scope = {**candidate["scope"], "seed": None}
+        frame = (await owner.post(url + "/recognize", json=scope)).json()["data"]
+        assert frame["area_mm2"] == candidate["area_mm2"]
+        assert not (await owner.get(url)).json()["data"]["rooms"]
+        body = {"expected_version": 0, "scope": candidate["scope"], "shape": {**candidate["shape"], "name": "排除内环"}}
+        forged = await owner.post(url, json={**body, "scope": {**scope, "excluded_sources": ["fake"]}})
+        assert forged.json()["data"]["code"] == "ROOM_EXCLUSION"
+        saved = (await owner.post(url, json=body)).json()["data"]["saved"]
+        address = url + "/" + saved["id"]
+        restored = (await owner.get(address)).json()["data"]
+        assert restored["result"]["scope"]["excluded_sources"] == ["3C"]
+        assert restored["result"]["excluded_walls"] == candidate["excluded_walls"]
+        # 批量识别不能把内环排除推广给其他房间，也不再把已校正的点报成冲突。
+        batch_input = {"sha256": point["sha256"], "unit": "m", "group_id": saved["group_id"]}
+        batch = (await owner.post(url + "/recognize-batch", json=batch_input)).json()["data"]
+        assert batch["existing_count"] == 1
+        assert sorted(item["name"] for item in batch["items"]) == ["书房", "起居室"]
+        # 同一文件重新点选时不沿用其他房间的排除状态，缓存也不能被校正污染。
+        assert (await owner.post(endpoint, json=point)).json()["data"] == raw
+        assert (await owner.put(address, json=body)).status_code == 409
+        assert (await owner.get(address)).json()["data"] == restored
+
+
+@requires_db
+def test_room_batch_api(tmp_path, monkeypatch):
+    """在隔离数据库中验证批量扫描不改变房间及分组。"""
+    monkeypatch.setenv("FILE_STORAGE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CAD_CACHE_DIR", str(tmp_path / "cache"))
+    get_settings.cache_clear()
+    asyncio.run(check_room_batch(monkeypatch))
+
+
+async def check_room_batch(monkeypatch):
+    """覆盖权限、原件版本、区域过滤、跨方案与确认后的轮廓去重。"""
+    async with project_api(monkeypatch) as (owner, other, _, _):
+        pid = (await owner.post(PROJECTS, json={"name": "批量扫描"})).json()["data"]["id"]
+        base = f"{PROJECTS}/{pid}/files"
+        content = (FIXTURES / "room_partition.dwg").read_bytes()
+        uploaded = await owner.post(base, files={"file": ("room_partition.dwg", content)}, data={"category": "main_dwg"})
+        url = base + "/" + uploaded.json()["data"]["id"] + "/rooms"
+        endpoint = url + "/recognize-batch"
+        data = {"sha256": hashlib.sha256(content).hexdigest(), "unit": "mm"}
+        assert (await other.post(endpoint, json=data)).status_code == 404
+        assert (await owner.post(endpoint, json={**data, "sha256": "c" * 64})).status_code == 409
+        assert (await owner.post(endpoint, json={**data, "excluded_sources": ["3C"]})).status_code == 422
+        initial = (await owner.get(url)).json()["data"]
+        plans = url + "/detect-plans"
+        assert (await other.post(plans, json=data)).status_code == 404
+        assert (await owner.post(plans, json={**data, "sha256": "a" * 64})).status_code == 409
+        assert (await owner.post(plans, json={**data, "group_id": None})).status_code == 422
+        assert (await owner.post(plans, json={**data, "unit": None})).json()["data"]["code"] == "ROOM_UNIT"
+        regions = (await owner.post(plans, json=data)).json()["data"]
+        left, right = regions["regions"]
+        assert not regions["limited"] and left["bounds"]["max"][0] < right["bounds"]["min"][0]
+        assert left["label_count"] == 2 and right["label_count"] == 0
+        # 已有分组与否不影响物理分区。按建议范围检索时不能带入相邻平面的疑点。
+        partition = (await owner.post(endpoint, json={**data, "selection": left["bounds"]})).json()["data"]
+        assert sorted(i["name"] for i in partition["items"]) == ["会议室", "办公室"]
+        batch = (await owner.post(endpoint, json=data)).json()["data"]
+        assert sorted(i["area_mm2"] for i in batch["items"] if not i["reason"]) == [16_000_000, 20_000_000]
+        assert [i["reason"] for i in batch["items"] if i["reason"]] == ["POINT_SEARCH_LIMIT"]
+        assert not batch["truncated"] and not initial["groups"] and (await owner.get(url)).json()["data"] == initial
+        selected = {**data, "selection": {"min": [0, 0], "max": [5100, 4100]}}
+        items = (await owner.post(endpoint, json=selected)).json()["data"]["items"]
+        assert len(items) == 1 and items[0]["name"] == "会议室"
+        single = (await owner.post(url + "/recognize-point", json={**data, "point": items[0]["seed"]})).json()["data"]
+        assert single["shape"] == items[0]["shape"]
+        body = {"expected_version": 0, "scope": single["scope"], "shape": single["shape"]}
+        saved = (await owner.post(url, json=body)).json()["data"]["saved"]
+        group_id = saved["group_id"]
+        assert (await owner.post(plans, json=data)).json()["data"] == regions
+        assert (await owner.post(endpoint, json=data)).status_code == 404
+        mismatch = await owner.post(endpoint, json={**data, "unit": "m", "group_id": group_id})
+        assert mismatch.status_code == 409 and mismatch.json()["data"]["code"] == "SCOPE_SCALE"
+        restricted = (await owner.post(endpoint, json={**data, "group_id": group_id})).json()["data"]
+        assert restricted["existing_count"] == 1
+        assert [i["name"] for i in restricted["items"] if not i["reason"]] == ["办公室"]
+        groups = url.removesuffix("rooms") + "room-scopes"
+        for floor, scheme, count in [("未指定楼层", "方案 A", 1), ("未指定楼层", "方案 B", 0), ("二楼", "方案 A", 0)]:
+            group = (await owner.post(groups, json={"floor": floor, "scheme": scheme, "zone": "北区"})).json()["data"]
+            result = (await owner.post(endpoint, json={**selected, "group_id": group["id"]})).json()["data"]
+            assert result["existing_count"] == count and len(result["items"]) == 1 - count
+        assert (await owner.get(url + "/" + saved["id"])).json()["data"] == saved
+        # 对同一分区并发确认，只能有一个人成功。同一张图内的其他区域和分组保持原状。
+        review_url = url + "/plan-review"
+        review = {**data, "key": left["key"], "title": "修正名称", "expected_version": 0}
+        before = (await owner.get(url)).json()["data"]
+        assert (await other.put(review_url, json=review)).status_code == 404
+        assert (await owner.put(review_url, json={**review, "title": " "})).status_code == 422
+        assert (await owner.put(review_url, json={**review, "key": "c" * 64})).status_code == 409
+        changes = await asyncio.gather(owner.put(review_url, json=review), owner.put(review_url, json=review))
+        assert sorted(c.status_code for c in changes) == [200, 409]
+        current = (await owner.post(plans, json=data)).json()["data"]["regions"]
+        assert current[0]["version"] == 1 and current[0]["confirmed_title"] == "修正名称"
+        assert current[0]["title"] is None and current[1] == right
+        undo = await owner.put(review_url, json={**review, "expected_version": 1, "title": None})
+        assert undo.json()["data"]["confirmed_title"] is None and undo.json()["data"]["version"] == 2
+        assert (await owner.get(url)).json()["data"] == before
+        await owner.post(base, files={"file": ("next.dwg", content)}, data={"category": "main_dwg"})
+        assert (await owner.post(endpoint, json={**data, "group_id": group_id})).status_code == 409
+        assert (await owner.post(plans, json=data)).status_code == 409
+        assert (await owner.put(review_url, json={**review, "expected_version": 2})).status_code == 409

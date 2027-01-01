@@ -1,29 +1,21 @@
 """在源图分析副本上构造单房间，保留墙线、洞口和房名的证据。"""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import isfinite
-from typing import Literal
 
 from shapely import Geometry, LineString, Polygon, box, unary_union
 from shapely import Point as Position
 from shapely.ops import polygonize
 
 from backend.domain.cad import Bounds
-from backend.domain.room import UNITS_MM, Opening, Point, RoomBasis, RoomResult, RoomScope, RoomShape, Wall
-from backend.domain.room_walls import WallTolerance, prepare_walls
+from backend.domain.room import UNITS_MM, BoundaryIssue, DrawingBasis, Opening, Point, RoomResult, RoomScope, RoomShape, Wall
+from backend.domain.room_diagnostics import boundary_checks, interior_issues, open_issues
+from backend.domain.room_openings import Symbol
+from backend.domain.room_walls import WallNetwork, WallTolerance, prepare_walls
 
 
 class RoomError(ValueError):
     """以稳定英文代码表示需要用户修正的房间输入。"""
-
-
-@dataclass(frozen=True)
-class Symbol:
-    """模型空间内一个门窗符号的范围及来源。"""
-
-    kind: Literal["door", "window"]
-    bounds: Bounds
-    source: str
 
 
 @dataclass
@@ -37,7 +29,7 @@ class Evidence:
     curved: bool = False
 
 
-def scale_for(scope: RoomBasis, evidence: Evidence) -> float | None:
+def scale_for(scope: DrawingBasis, evidence: Evidence) -> float | None:
     """按已知直线长度重新计算毫米换算系数，拒绝无效引用。"""
     if not scope.calibration:
         return UNITS_MM.get(scope.unit)
@@ -64,37 +56,61 @@ def point_rejection(face: Polygon, network: Geometry, scale: float) -> str | Non
     return None
 
 
-def candidate(scope: RoomScope, evidence: Evidence, tolerance: WallTolerance, notices: list[str], scale: float | None) -> RoomShape:
+def wall_geometry(prepared: WallNetwork, tolerance: WallTolerance) -> Geometry:
+    """单间和批量共用交点切分精度与构面资源上限。"""
+    network = unary_union(prepared.lines, grid_size=tolerance.grid)
+    if len(network.geoms if hasattr(network, "geoms") else [network]) > 6000:
+        raise RoomError("ROOM_TOO_DENSE")
+    return network
+
+
+def candidate(
+    scope: RoomScope,
+    evidence: Evidence,
+    tolerance: WallTolerance,
+    notices: list[str],
+    scale: float | None,
+    prepared: WallNetwork,
+    issues: list[BoundaryIssue],
+) -> RoomShape:
     """按明确点击点或框选中心定位闭合面，搜索框只筛选证据，不参与构面。"""
     region = box(*scope.selection.min, *scope.selection.max)
-    lines, repaired = prepare_walls(evidence.walls, [symbol.bounds for symbol in evidence.symbols], tolerance)
-    if repaired:
+    lines = prepared.lines
+    if prepared.repaired:
         notices.append("WALL_GAP_CLOSED")
     # 切分交点后构面，精度网格只作用于副本。拒绝带内环的墙带、越界面和过于复杂的轮廓。
     center = Position(scope.seed) if scope.seed else region.centroid
     if not lines:
         notices.append("OPEN_BOUNDARY")
         return RoomShape()
-    network = unary_union(lines, grid_size=tolerance.grid)
-    if len(network.geoms if hasattr(network, "geoms") else [network]) > 6000:
-        raise RoomError("ROOM_TOO_DENSE")
+    network = wall_geometry(prepared, tolerance)
     # 在共享墙或有依据的门窗补线附近点击时，两侧房间均不可自动选取。
     if scope.seed and network.distance(center) <= tolerance.distance:
         notices.append("POINT_ON_WALL")
         return RoomShape()
     window = region.buffer(tolerance.distance)
-    faces = [face for face in polygonize(network) if (scope.seed or not face.interiors) and face.covers(center) and window.covers(face)]
+    faces = [face for face in polygonize(network) if face.covers(center) and window.covers(face)]
     if not faces:
+        issues.extend(open_issues(network, center, prepared, evidence.walls, tolerance.grid))
         notices.append("OPEN_BOUNDARY")
         return RoomShape()
+    face = min(faces, key=lambda face: face.area)
     if scope.seed:
         if not scale:
             raise RoomError("ROOM_UNIT")
         reason = "POINT_CONFLICT" if len(faces) != 1 else point_rejection(faces[0], network, scale)
         if reason:
+            if reason == "POINT_CONFLICT":
+                issues.extend(interior_issues(face, network, evidence.walls, tolerance.distance, tolerance.grid))
+                issues.extend(boundary_checks(face, prepared, tolerance.grid))
             notices.append(reason)
             return RoomShape()
-    polygon = min(faces, key=lambda face: face.area).simplify(0)
+    elif face.interiors or network.intersects(face.buffer(-tolerance.distance)):
+        issues.extend(interior_issues(face, network, evidence.walls, tolerance.distance, tolerance.grid))
+        issues.extend(boundary_checks(face, prepared, tolerance.grid))
+        notices.append("BOUNDARY_CONFLICT")
+        return RoomShape()
+    polygon = face.simplify(0)
     points = list(polygon.exterior.coords)[:-1]
     if len(points) > 128:
         notices.append("COMPLEX_BOUNDARY")
@@ -103,12 +119,18 @@ def candidate(scope: RoomScope, evidence: Evidence, tolerance: WallTolerance, no
     if len(labels) > 1:
         # 同名房间也可能分属两间，只有同一位置的重复文字可以视为一处。
         if scope.seed and len(set(labels)) > 1:
+            for text, point, source in evidence.labels:
+                if (text, point) in labels:
+                    issues.append(BoundaryIssue(code="LABELS", bounds=Bounds(min=point, max=point), sources=[source]))
+                    if len(issues) >= 8:
+                        break
             notices.append("POINT_CONFLICT")
             return RoomShape()
         notices.append("MULTIPLE_NAMES")
     name = min((center.distance(Position(point)), text) for text, point in labels)[1] if labels else ""
     if not name:
         notices.append("NO_NAME")
+    issues.extend(boundary_checks(face, prepared, tolerance.grid))
     return RoomShape(name=name, boundary=points)
 
 
@@ -128,7 +150,7 @@ def project_symbol(a: Point, b: Point, symbol: Symbol, tolerance: float) -> tupl
     return max(0.0, start), min(1.0, end)
 
 
-def annotate(shape: RoomShape, evidence: Evidence, tolerance: float, automatic: bool, notices: list[str]):
+def annotate(shape: RoomShape, evidence: Evidence, symbols: list[Symbol], tolerance: float, automatic: bool, notices: list[str]):
     """重新关联来源，按墙边合并重复符号，人工洞口只引用与它实际重叠的同类证据。"""
     points = shape.boundary
     edges = []
@@ -143,7 +165,7 @@ def annotate(shape: RoomShape, evidence: Evidence, tolerance: float, automatic: 
                 if v > u:
                     sources.add(wall.source)
         edges.append(sorted(sources))
-        for symbol in evidence.symbols:
+        for symbol in symbols:
             interval = project_symbol(a, b, symbol, tolerance)
             if interval:
                 matches.append((index, symbol, *interval))
@@ -156,7 +178,9 @@ def annotate(shape: RoomShape, evidence: Evidence, tolerance: float, automatic: 
             if not any(o.edge == edge and o.start < end and start < o.end for o in shape.openings):
                 shape.openings.append(Opening(kind=symbol.kind, edge=edge, start=start, end=end))
     refs = [
-        sorted({s.source for edge, s, start, end in matches if edge == o.edge and s.kind == o.kind and start < o.end and o.start < end})
+        sorted(
+            {key for edge, s, start, end in matches if edge == o.edge and s.kind == o.kind and start < o.end and o.start < end for key in s.sources}
+        )
         for o in shape.openings
     ]
     name_source = None
@@ -182,11 +206,35 @@ def validate_shape(scope: RoomScope, shape: RoomShape, tolerance: float) -> Poly
     return polygon
 
 
+def matching_sources(scope: RoomScope, evidence: Evidence, requested: set[str]) -> set[str]:
+    """按选区内真实墙段验证完整实例路径，排除仅包围盒相交的斜线。"""
+    region = box(*scope.selection.min, *scope.selection.max)
+    return {w.source for w in evidence.walls if w.source in requested and region.intersects(LineString([w.start, w.end]))}
+
+
+def filter_walls(scope: RoomScope, evidence: Evidence) -> tuple[Evidence, list[Wall]]:
+    """按完整实例路径移出当前选区的直墙，不修改原索引、比例依据或其他房间。"""
+    excluded = set(scope.excluded_sources)
+    if not excluded:
+        return evidence, []
+    # 任何未知或范围外来源都拒绝整份清单，避免校正稿在无提示的情况下丢失部分选择。
+    if matching_sources(scope, evidence, excluded) != excluded:
+        raise RoomError("ROOM_EXCLUSION")
+    removed = [wall for wall in evidence.walls if wall.source in excluded]
+    remaining = [wall for wall in evidence.walls if wall.source not in excluded]
+    return replace(evidence, walls=remaining), removed
+
+
 def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = None) -> RoomResult:
     """计算候选或验证校正稿，面积与正逆变换由服务端从同一比例生成。"""
+    # 识别和保存均从未过滤的原始证据重建排除结果，防止客户端注入墙段或误用旧版本。
+    evidence, excluded_walls = filter_walls(scope, evidence)
     scale = scale_for(scope, evidence)
     tolerance = WallTolerance.for_scope(scope, scale)
     notices = []
+    issues = []
+    # 校正保存也从原始证据重新解析组合洞口，不能信任客户端传来的图元关联。
+    prepared = prepare_walls(evidence.walls, evidence.symbols, tolerance)
     if evidence.curved:
         notices.append("CURVED_WALL")
     if not scale:
@@ -197,11 +245,12 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         if not corrected.name.strip():
             raise RoomError("ROOM_NAME")
         polygon = validate_shape(scope, corrected, tolerance.distance)
+        issues.extend(boundary_checks(polygon, prepared, tolerance.grid))
         shape = corrected.model_copy(update={"name": corrected.name.strip()})
     else:
-        shape = candidate(scope, evidence, tolerance, notices, scale)
+        shape = candidate(scope, evidence, tolerance, notices, scale, prepared, issues)
         polygon = Polygon(shape.boundary) if shape.boundary else None
-    edges, refs, label = annotate(shape, evidence, tolerance.distance, corrected is None, notices)
+    edges, refs, label = annotate(shape, evidence, prepared.symbols, tolerance.distance, corrected is None, notices)
     area = polygon.area * scale**2 if polygon and scale else None
     if area is not None and not isfinite(area):
         raise RoomError("ROOM_BOUNDARY")
@@ -210,9 +259,11 @@ def analyze(scope: RoomScope, evidence: Evidence, corrected: RoomShape | None = 
         scope=scope,
         shape=shape,
         walls=evidence.walls,
+        excluded_walls=excluded_walls,
         area_mm2=area,
         notices=notices,
-        rules_version="room-3" if scope.seed else "room-2",
+        issues=issues[:8],
+        rules_version="room-5" if excluded_walls else "room-4",
         edge_sources=edges,
         opening_sources=refs,
         name_source=label,

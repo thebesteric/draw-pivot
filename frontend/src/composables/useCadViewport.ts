@@ -10,6 +10,7 @@ function rectangle(a: Point, b: Point): Bounds {
 export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadEntity[]>) {
   const svg = ref<SVGSVGElement>()
   const picking = ref(false)
+  const panning = ref(false)
   const selected = ref<CadEntity>()
   const selection = ref<Bounds>()
   const draft = ref<Bounds>()
@@ -87,6 +88,7 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
     if (picking.value) {
       draft.value = rectangle(snap(drag.start, pixel * 6), snap(end, pixel * 6))
     } else {
+      panning.value = true
       const [x, y, w, h] = drag.view
       view.value = [x - dx, y + dy, w, h]
     }
@@ -110,8 +112,9 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
     }
     drag = undefined
     draft.value = undefined
+    panning.value = false
     return seed
   }
 
-  return { svg, picking, selected, selection, view, full, area, fit, zoom, begin, move, end }
+  return { svg, picking, panning, selected, selection, view, full, area, fit, zoom, begin, move, end }
 }

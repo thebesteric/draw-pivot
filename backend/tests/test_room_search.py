@@ -52,7 +52,7 @@ def test_room_index_keeps_off_center_point_and_sources():
     request = RoomPoint(sha256=DIGEST, point=(100, 300), unit="custom", calibration=Calibration(entity_id="L", length_mm=500))
     result = search_room(request, collect, index.reference_length("L"))
     assert calls == [1500, 3000, 6000]
-    assert result.rules_version == "room-3" and result.scope.seed == request.point
+    assert result.rules_version == "room-4" and result.scope.seed == request.point
     assert result.area_mm2 == pytest.approx(20_000_000)
     assert result.shape.name == "小包厢" and result.name_source == "T"
     assert result.opening_sources == [["D"]]

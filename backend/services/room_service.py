@@ -7,14 +7,27 @@ from shapely import Polygon, STRtree
 from shapely.errors import GEOSException
 
 from backend.domain.room import RoomPoint, RoomResult, RoomScope, RoomShape
+from backend.domain.room_batch import BatchRequest, BatchResult, scan_rooms
+from backend.domain.room_plans import PlanRegion, PlanRequest, PlanResult, detect_plans
 from backend.domain.room_recognition import RoomError, analyze
 from backend.domain.room_search import search_room
-from backend.schemas.room import GroupBasis, GroupEdit, GroupInput, GroupView, Overlap, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
+from backend.schemas.room import (
+    GroupBasis,
+    GroupEdit,
+    GroupInput,
+    GroupView,
+    Overlap,
+    PlanReviewInput,
+    RoomCatalog,
+    RoomChange,
+    RoomConfirm,
+    RoomDetail,
+)
 from backend.services.cad_service import CadService
 from backend.services.errors import Conflict, InvalidMaterial, NotFound
 from backend.services.preview_cache import PreviewCache
 from backend.storage.preview_cache import CachedPreview
-from backend.storage.schema import DrawingScope, ProjectRoom
+from backend.storage.schema import DrawingScope, PlanReview, ProjectRoom
 
 
 def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope | RoomPoint, shape: RoomShape | None) -> RoomResult:
@@ -33,19 +46,51 @@ def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope | RoomP
         raise InvalidMaterial("ROOM_BOUNDARY", "Room geometry cannot be evaluated.") from exc
 
 
+def evaluate_plans(cache: PreviewCache, entry: CachedPreview, request: PlanRequest) -> PlanResult:
+    """在同一预览版本上计算比例与平面留白，避免向接口暴露内部几何错误。"""
+    if entry.drawing.report.source_sha256 != request.sha256:
+        raise Conflict("ROOM_STALE", "Drawing checksum has changed.")
+    try:
+        index = cache.room_index(entry)
+        length = index.reference_length(request.calibration.entity_id) if request.calibration else None
+        return detect_plans(request, entry.drawing.report.bounds_source, index.plan_evidence(), length)
+    except RoomError as exc:
+        raise InvalidMaterial(str(exc), "Invalid plan detection input.") from exc
+    except (ArithmeticError, ValueError) as exc:
+        raise InvalidMaterial("ROOM_BOUNDARY", "Drawing regions cannot be evaluated.") from exc
+
+
+def evaluate_batch(
+    cache: PreviewCache, entry: CachedPreview, request: BatchRequest, existing: list[RoomShape], expected_scale: float | None
+) -> BatchResult:
+    """在线程中复用同一份已校验的预览和空间索引，避免逐间读取文件。"""
+    if entry.drawing.report.source_sha256 != request.sha256:
+        raise Conflict("ROOM_STALE", "Drawing checksum has changed.")
+    try:
+        index = cache.room_index(entry)
+        length = index.reference_length(request.calibration.entity_id) if request.calibration else None
+        return scan_rooms(request, entry.drawing.report.bounds_source, index.collect, length, existing, expected_scale)
+    except RoomError as exc:
+        if str(exc) == "SCOPE_SCALE":
+            raise Conflict("SCOPE_SCALE", "Inconsistent drawing scale.") from exc
+        raise InvalidMaterial(str(exc), "Invalid batch recognition input.") from exc
+    except (GEOSException, ArithmeticError, ValueError) as exc:
+        raise InvalidMaterial("ROOM_BOUNDARY", "Room geometry cannot be evaluated.") from exc
+
+
 def detail(row: ProjectRoom) -> RoomDetail:
     """把持久化快照还原为可独立编辑的房间。"""
     return RoomDetail(id=row.id, group_id=row.scope_id, version=row.version, result=RoomResult.model_validate(row.snapshot))
 
 
-def require_group(groups: dict[UUID, DrawingScope], group_id: UUID | None) -> DrawingScope:
+def require_group[T: (DrawingScope, GroupView)](groups: dict[UUID, T], group_id: UUID | None) -> T:
     """只接受当前项目当前文件实际包含的分组编号。"""
     if group_id not in groups:
         raise NotFound("SCOPE_NOT_FOUND", "Drawing group not found.")
     return groups[group_id]
 
 
-def same_plan(group: DrawingScope, target: DrawingScope | GroupInput) -> bool:
+def same_plan(group: DrawingScope | GroupView, target: DrawingScope | GroupInput) -> bool:
     """区域边界不能隔离同层同方案的重复面积，独立楼层及备选方案互不干扰。"""
     return (group.floor, group.scheme) == (target.floor, target.scheme)
 
@@ -179,6 +224,58 @@ class RoomService:
             raise Conflict("ROOM_STALE", "A newer main drawing exists.")
         entry, _ = await self.cad.preview(project_id, file_id)
         return await to_thread.run_sync(evaluate, self.cad.cache, entry, scope, shape)
+
+    async def plans(self, project_id: UUID, file_id: UUID, request: PlanRequest) -> PlanResult:
+        """只读检测已授权的当前主图，检测结果与用户尚未指定的分组无关。"""
+        if not await self._main(project_id, file_id):
+            raise Conflict("ROOM_STALE", "A newer main drawing exists.")
+        entry, _ = await self.cad.preview(project_id, file_id)
+        result = await to_thread.run_sync(evaluate_plans, self.cad.cache, entry, request)
+        reviews = await self.repo.plan_reviews(project_id, file_id, [plan.key for plan in result.regions])
+        for plan in result.regions:
+            if row := reviews.get(plan.key):
+                plan.version, plan.confirmed_title = row.version, row.title
+        return result
+
+    async def review_plan(self, project_id: UUID, file_id: UUID, request: PlanReviewInput) -> PlanRegion:
+        """写入明确确认或撤回的图名，保留原图依据，不改动房间和楼层分组。"""
+        project, _ = await self.workspace.projects.require_access(project_id, write=True, lock=False)
+        self.workspace.ensure_open(project)
+        # 分区位置和原图依据必须由服务端重新提取，不信任客户端提供的范围或原文。
+        result = await self.plans(project_id, file_id, request)
+        plan = next((item for item in result.regions if item.key == request.key), None)
+        if plan is None:
+            raise Conflict("PLAN_CONFLICT", "Drawing region changed.")
+        # 与换图和房间确认共用事务锁，锁内重新校验版本，防止并发创建或撤回覆盖。
+        await self._lock(project_id, file_id)
+        row = (await self.repo.plan_reviews(project_id, file_id, [plan.key])).get(plan.key)
+        if (row.version if row else 0) != request.expected_version or (not row and not request.title):
+            raise Conflict("PLAN_CONFLICT", "Plan review changed.")
+        if row is None:
+            row = PlanReview(project_id=project_id, file_id=file_id, region_key=plan.key, version=0)
+            self.repo.add(row)
+        row.title = request.title
+        row.version += 1
+        row.evidence = plan.model_dump(mode="json", exclude={"confirmed_title", "version"})
+        plan.confirmed_title, plan.version = row.title, row.version
+        await self.workspace.db.commit()
+        return plan
+
+    async def recognize_batch(self, project_id: UUID, file_id: UUID, request: BatchRequest) -> BatchResult:
+        """仅扫描有权访问的当前主图，既不创建默认分组，也不修改已确认快照。"""
+        catalog = await self.catalog(project_id, file_id)
+        if not catalog.current:
+            raise Conflict("ROOM_STALE", "A newer main drawing exists.")
+        existing = []
+        expected_scale = None
+        if catalog.groups or request.group_id is not None:
+            groups = {g.id: g for g in catalog.groups}
+            target = require_group(groups, request.group_id)
+            expected_scale = target.basis.to_mm[0] if target.basis else None
+            # 与保存时使用相同的楼层和方案判断，不能通过切换区域绕过重叠提示。
+            existing = [room.shape for room in catalog.rooms if same_plan(groups[room.group_id], target)]
+        entry, _ = await self.cad.preview(project_id, file_id)
+        return await to_thread.run_sync(evaluate_batch, self.cad.cache, entry, request, existing, expected_scale)
 
     async def confirm(self, project_id: UUID, file_id: UUID, request: RoomConfirm, room_id: UUID | None = None) -> RoomChange:
         """按独立版本确认新增或编辑，重叠确认只能用于已看过的房间版本组合。"""

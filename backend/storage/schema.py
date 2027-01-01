@@ -295,6 +295,23 @@ class ProjectFile(StoredFile, ProjectRecord):
     category: Mapped[str] = mapped_column(String(32), comment="资料类别，如主图、文档、效果图或补件")
 
 
+class PlanReview(ProjectRecord):
+    """保留独立平面的图名核对意见，原图文字和房间分组不随之修改。"""
+
+    __tablename__ = "b_plan_reviews"
+    __table_args__ = (
+        UniqueConstraint("project_id", "file_id", "region_key"),
+        _project_fk("file_id", "b_project_files"),
+        {"comment": "按主图版本与墙线范围隔离的平面图名复核"},
+    )
+
+    file_id: Mapped[UUID] = mapped_column(comment="所属主图原件编号")
+    region_key: Mapped[str] = mapped_column(String(64), comment="分区墙线范围摘要，与同名平面的显示顺序无关")
+    title: Mapped[str | None] = mapped_column(String(80),comment="人工确认的平面名称，撤回确认后为空")
+    version: Mapped[int] = mapped_column(comment="图名复核乐观锁版本")
+    evidence: Mapped[dict] = mapped_column(JSONB,comment="核对时的分区范围、图名疑点和原图文字来源")
+
+
 class DrawingScope(ProjectRecord):
     """定义主图中的楼层、区域、方案组合及同组房间共享的坐标基准。"""
 

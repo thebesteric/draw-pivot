@@ -12,6 +12,9 @@ Unit = Literal["mm", "cm", "m", "km", "in", "ft", "yd", "custom"]
 UNITS_MM = {"mm": 1, "cm": 10, "m": 1000, "km": 1000000, "in": 25.4, "ft": 304.8, "yd": 914.4}
 
 
+WallSource = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^\S+$", description="原图墙线图元的完整实例路径")]
+
+
 class Calibration(BaseModel):
     """标定依据只包含已知长度和源直线，比例由服务端重新计算。"""
 
@@ -19,7 +22,7 @@ class Calibration(BaseModel):
     length_mm: float = Field(gt=0, le=1e10, allow_inf_nan=False, description="设计师确认的直线实际长度，单位毫米")
 
 
-class RoomBasis(BaseModel):
+class DrawingBasis(BaseModel):
     """框选和点选共用主图版本与单位依据。"""
 
     sha256: str = Field(pattern="^[0-9a-f]{64}$", description="对应主图版本的原件摘要")
@@ -28,9 +31,22 @@ class RoomBasis(BaseModel):
 
     @model_validator(mode="after")
     def validate_basis(self):
-        """自定义比例仅接受原图直线和设计师确认的实际长度。"""
+        """校验标定方式是否和单位一致。"""
         if (self.unit == "custom") != (self.calibration is not None):
             raise ValueError("Calibration must match the chosen unit.")
+        return self
+
+
+class RoomBasis(DrawingBasis):
+    """只有独立房间可以指定手动排除清单。"""
+
+    excluded_sources: list[WallSource] = Field(default_factory=list, max_length=32, description="本房间手动排除的墙线图元实例路径，默认不排除")
+
+    @model_validator(mode="after")
+    def validate_sources(self):
+        """拒绝重复的排除路径。"""
+        if len(set(self.excluded_sources)) != len(self.excluded_sources):
+            raise ValueError("Excluded wall sources must be unique.")
         return self
 
 
@@ -81,12 +97,22 @@ class Wall(BaseModel):
     source: str = Field(description="顶层句柄及块实例路径")
 
 
+class BoundaryIssue(BaseModel):
+    """在原图坐标中定位需要核对的局部证据，不作为可保存的房间边界。"""
+
+    code: Literal["GAP", "ENDPOINT", "INNER_RING", "PARTITION", "LABELS", "SWING", "JUNCTION", "CONFLICT"] = Field(description="边界复核原因码")
+    bounds: Bounds = Field(description="原图异常或修复位置的包围盒，单个端点可退化为点")
+    sources: list[str] = Field(max_length=16, description="相关墙线、文字或门窗的实例路径，最多十六项")
+    width_mm: float | None = Field(default=None, description="已标定缺口或接缝的宽度，单位毫米")
+
+
 class RoomResult(BaseModel):
     """识别和校正共用的房间快照，保留计算依据和来源信息。"""
 
     scope: RoomScope = Field(description="选区及标定依据")
     shape: RoomShape = Field(description="房名、边界和门窗")
-    walls: list[Wall] = Field(description="参与分析的原始墙线")
+    walls: list[Wall] = Field(description="排除后参与分析的原始墙线")
+    excluded_walls: list[Wall] = Field(default_factory=list, description="本房间已排除的原始墙段，仅供定位、复核与恢复，历史记录默认为空")
     edge_sources: list[list[str]] = Field(description="各边对应的墙线来源路径，人工新增边可为空")
     opening_sources: list[list[str]] = Field(description="各洞口对应的原图实例路径，人工新增洞口可为空")
     name_source: str | None = Field(description="房名文字的实例路径，手工输入时可为空")
@@ -94,4 +120,5 @@ class RoomResult(BaseModel):
     to_mm: tuple[float, float, float] | None = Field(description="转为项目毫米坐标的统一缩放系数及横纵平移量")
     to_source: tuple[float, float, float] | None = Field(description="还原到源图坐标的统一缩放系数及横纵平移量")
     notices: list[str] = Field(description="单位、边界或识别范围相关提示码")
+    issues: list[BoundaryIssue] = Field(default_factory=list, max_length=8, description="按位置列出的边界复核项，历史记录默认为空")
     rules_version: str = Field(default="room-1", description="识别和容差规则版本")

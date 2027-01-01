@@ -62,7 +62,7 @@ function applyFonts(messages: string[]) {
 }
 
 const { original, weights, linetypes, definitions: showDefinitions, definitionCount: definitions, visible, displayVars } = display
-const { svg, picking, selected, selection, view, full, area, fit, zoom, begin, move, end } = useCadViewport(data, visible)
+const { svg, picking, panning, selected, selection, view, full, area, fit, zoom, begin, move, end } = useCadViewport(data, visible)
 const pointPicking = ref(false)
 const { dashVars, ratio, visibleBox } = useCadDashes(data, svg, view)
 const viewport = { view: visibleBox, ratio, linetypes }
@@ -350,7 +350,7 @@ watch([panel, data], ([name, drawing]) => {
     </div>
     <div class="canvas" :class="{ 'cad-original': original, 'cad-weights': weights }">
       <span v-if="fontStatus" class="font-sync" role="status">{{ fontStatus }}</span>
-      <svg v-if="view && (full || focus)" ref="svg" tabindex="-1" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking: picking || pointPicking }"
+      <svg v-if="view && (full || focus)" ref="svg" tabindex="-1" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking: picking || pointPicking, panning }"
         @wheel.prevent="zoom($event.deltaY < 0 ? 0.84 : 1 / 0.84, $event)"
         @pointerdown="begin" @pointermove="move" @pointerup="finishGesture" @pointercancel="end" @lostpointercapture="end">
         <!-- 只绑定数值路径和转义后的纯文本。图元沿用源坐标，文字单独恢复朝向。 -->
@@ -379,7 +379,7 @@ watch([panel, data], ([name, drawing]) => {
       <RoomManager v-if="panel === 'room' && view && report.source_sha256" ref="room"
         :project-id="projectId" :file-id="fileId" :sha256="report.source_sha256" :writable="writable"
         :selection="selection" :unit="unit" :calibration="reference" :view="view" :ratio="ratio" :picking="picking || pointPicking" @point="startPoint"
-        @close="panel = undefined; picking = false" @select="pickRoom" @restore="restoreRoom" @basis="applyBasis" @fit="fit" />
+        @close="panel = undefined; picking = false" @select="pickRoom" @range="selection = $event" @restore="restoreRoom" @basis="applyBasis" @fit="fit" />
       <aside v-else-if="panel && panel !== 'room'" v-show="!focus" :class="{ report: panel === 'report' }">
         <header>{{ panel === 'report' ? '图纸诊断报告' : panel === 'layers' ? '图层与样式' : '定位图元' }}
           <button aria-label="关闭面板" @click="panel = undefined"><ElIcon><Close /></ElIcon></button>
@@ -468,13 +468,17 @@ watch([panel, data], ([name, drawing]) => {
 .cad .cad-tools .warning, aside .warning { color: #a35607; }
 .canvas {
   --cad-paper: #f2f0e8;
+  /* 使用高对比度 SVG 手形光标，避免 Windows Chromium 硬件加速下原生 grab/grabbing 透明不可见。 */
+  --cad-cursor-grab: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath fill='%23ffffff' stroke='%231f2328' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M8.5 20.5c-.6-1.4-1.3-2.5-2.6-4.1l-1.9-2.4a1.3 1.3 0 0 1 2-1.7l1.5 1.5V6.3a1.25 1.25 0 0 1 2.5 0v4.2V4.7a1.25 1.25 0 0 1 2.5 0v5.6V5.7a1.25 1.25 0 0 1 2.5 0v5.1V8.1a1.25 1.25 0 0 1 2.5 0v6.2c0 2.5-.9 4.5-2 6.2z'/%3E%3C/svg%3E") 12 12, grab;
+  --cad-cursor-grabbing: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath fill='%23ffffff' stroke='%231f2328' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M8.5 20.2c-.8-1.4-1.7-2.6-2.8-4.1l-1.1-1.6a1.3 1.3 0 0 1 2.1-1.5l.8.9v-3.7a1.3 1.3 0 0 1 2.6 0v1.4v-2.1a1.3 1.3 0 0 1 2.6 0v2.1v-1.7a1.3 1.3 0 0 1 2.6 0v1.9v-1a1.25 1.25 0 0 1 2.5 0v4c0 2.3-.9 4-2 5.4z'/%3E%3C/svg%3E") 12 12, grabbing;
   flex: 1; min-height: 0; position: relative; display: grid; place-items: center; color: var(--ink);
   background: radial-gradient(#d6d1c6 0.8px, transparent 1px) 0 0 / 19px 19px, var(--cad-paper);
 }
 .font-sync { position: absolute; left: 8px; bottom: 8px; z-index: 1; background: var(--surface); padding: 6px 10px; font-size: 12px; pointer-events: none; }
-.canvas > svg { position: absolute; width: 100%; height: 100%; inset: 0; cursor: grab; touch-action: none; user-select: none; }
-.canvas > svg:active { cursor: grabbing; }
+.canvas > svg { position: absolute; width: 100%; height: 100%; inset: 0; cursor: var(--cad-cursor-grab); touch-action: none; user-select: none; }
+.canvas > svg:active:not(.picking) { cursor: var(--cad-cursor-grabbing); }
 .canvas > svg.picking { cursor: crosshair; }
+.canvas > svg.panning { cursor: var(--cad-cursor-grabbing); }
 .dense { --weight: 0.8; }
 .hide-definitions :deep(.definition-point) { display: none !important; }
 .canvas.cad-original { --cad-paper: #172333; background: var(--cad-paper); color: #ebf1fb; }
@@ -488,7 +492,7 @@ watch([panel, data], ([name, drawing]) => {
   color: var(--surface); border-radius: 5px; padding: 7px 10px;
 }
 .pen { display: block; font-size: 11px; color: var(--muted); }
-svg:not(.picking) :deep([data-entity]:hover) { color: #bb4216; cursor: pointer; }
+svg:not(.picking, .panning) :deep([data-entity]:hover) { color: #bb4216; cursor: pointer; }
 .picked { pointer-events: none; --highlight: #bb4216; --weight: 3.5; --focus-weight: 3.5; }
 .selection { pointer-events: none; stroke: #126d5b; fill: #227e6524; stroke-dasharray: 6 3; stroke-width: 1.6; }
 .cad-info {

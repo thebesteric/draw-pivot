@@ -3,8 +3,19 @@ from typing import Annotated
 from pydantic import UUID7, BaseModel, Field, StringConstraints
 
 from backend.domain.room import Calibration, RoomResult, RoomScope, RoomShape
+from backend.domain.room_plans import PlanRequest
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64, pattern=r"^[^\x00-\x1f]+$")]
+
+
+class PlanReviewInput(PlanRequest):
+    """明确提交图名复核，空值用于撤回确认。"""
+
+    key: str = Field(pattern="^[0-9a-f]{64}$", description="当前主图自动识别的分区标识")
+    expected_version: int = Field(ge=0, description="图名复核当前版本，首次确认为零")
+    title: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80, pattern=r"^[^\x00-\x1f]+$")] | None = Field(
+        description="确认的图名或修正名称，传空值表示恢复待核对"
+    )
 
 
 class GroupInput(BaseModel):

@@ -133,10 +133,11 @@ def test_repair_and_provenance(gap):
     """合并后保留全部原始证据和亚毫米坐标，按需提示微缝修复。"""
     scope, evidence = selection(), rectangle(gap)
     before = [w.model_dump() for w in evidence.walls]
-    lines, repaired = prepare_walls(evidence.walls, [], WallTolerance.for_scope(scope, 1))
-    assert len(lines) == 4 and repaired == (gap > 0)
+    prepared = prepare_walls(evidence.walls, [], WallTolerance.for_scope(scope, 1))
+    repaired = prepared.repaired
+    assert len(prepared.lines) == 4 and repaired == (gap > 0)
     result = analyze(scope, evidence)
-    assert result.rules_version == "room-2"
+    assert result.rules_version == "room-4"
     assert result.area_mm2 == pytest.approx(5000.25 * 4000.125, abs=0.001)
     assert ("WALL_GAP_CLOSED" in result.notices) == repaired
     assert ["0", "1", "2", "3"] in result.edge_sources

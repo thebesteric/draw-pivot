@@ -7,6 +7,7 @@ import { roomApi, type Calibration, type DrawingGroup, type GroupInput, type Roo
   type RoomDetail, type RoomResult, type RoomSummary } from '../api/room'
 import type { Bounds, Point } from '../types/cad'
 import CadRoomEditor from './CadRoomEditor.vue'
+import RoomBatchPanel from './RoomBatchPanel.vue'
 import RoomGroups from './RoomGroups.vue'
 import RoomMap from './RoomMap.vue'
 
@@ -23,7 +24,7 @@ const props = defineProps<{
   picking: boolean
 }>()
 const emit = defineEmits<{
-  close: []; select: []; point: []; restore: [result: RoomResult]; fit: [bounds: Bounds]
+  range: [value?: Bounds]; close: []; select: []; point: []; restore: [result: RoomResult]; fit: [bounds: Bounds]
   basis: [value: NonNullable<DrawingGroup['basis']>]
 }>()
 const controller = new AbortController()
@@ -37,6 +38,11 @@ const showGroups = ref(false)
 const groupsPanel = ref<InstanceType<typeof RoomGroups>>()
 const editor = ref<InstanceType<typeof CadRoomEditor>>()
 const editing = ref(false)
+const batch = ref(false)
+const batchGroup = ref<string>()
+const draft = ref<RoomResult>()
+const previousRange = ref<Bounds>()
+const batchPanel = ref<InstanceType<typeof RoomBatchPanel>>()
 const activeId = ref<string>()
 const selected = ref(new Set<string>())
 const hidden = ref(new Set<string>())
@@ -51,7 +57,14 @@ const rows = computed(() => {
   return catalog.value.rooms.filter(r => ids.has(r.group_id))
 })
 const checked = computed(() => rows.value.filter(r => selected.value.has(r.id)))
-const visible = computed(() => rows.value.filter(r => !hidden.value.has(r.id) && (!editing.value || r.id !== activeId.value)))
+const visible = computed(() => {
+  const target = groups.value.get(batchGroup.value ?? '')
+  return (batch.value ? catalog.value.rooms : rows.value).filter(r => {
+    if (hidden.value.has(r.id) || (editing.value && r.id === activeId.value)) return false
+    const group = groups.value.get(r.group_id)
+    return !batch.value || (!!target && group?.floor === target.floor && group.scheme === target.scheme)
+  })
+})
 const colors = computed(() => new Map(catalog.value.rooms.map((r, index) => [r.id, 'hsl(' + (158 + index * 137.508) % 360 + ' 67% 37%)'])))
 const totals = computed(() => {
   const result = new Map<string, RoomSummary[]>()
@@ -136,9 +149,33 @@ function open(item?: RoomSummary) {
   error.value = ''
 }
 
+/** 有多个匹配分组时要求手动选择，防止扫错楼层或方案。 */
+function startBatch() {
+  batchGroup.value = matching.value.length === 1 ? matching.value[0].id : undefined
+  batch.value = true
+}
+
+/** 批量候选始终作为新房间，保留原选区以便返回继续复核。 */
+function review(value: RoomResult) {
+  previousRange.value = props.selection
+  draft.value = value
+  open()
+}
+
+/** 返回批量清单时恢复原选框，已保存的房间按最新目录重新比对。 */
+function leaveEditor() {
+  if (batch.value) {
+    emit('range', previousRange.value)
+    if (activeId.value) batchPanel.value?.rescan()
+  }
+  draft.value = undefined
+  editing.value = false
+}
+
 /** 保存后刷新分组基准和统计，同时保留校正面板供继续核对。 */
 function saved(room: RoomDetail) {
   activeId.value = room.id
+  if (batch.value && !batchGroup.value) batchGroup.value = room.group_id
   hidden.value.delete(room.id)
   if (!matching.value.some(g => g.id === room.group_id)) filter()
   void run(refresh)
@@ -188,11 +225,14 @@ onBeforeUnmount(() => controller.abort())
 
 <template>
   <RoomMap v-if="visible.length" :rooms="visible" :colors="colors" :selected="selected" :view="view" :ratio="ratio" />
+  <RoomBatchPanel v-if="batch" ref="batchPanel" v-bind="props" v-model:group-id="batchGroup"
+    :groups="catalog.groups" :suspended="editing || picking" :disabled="busy || !editable"
+    @close="batch = false" @select="emit('select')" @fit="emit('fit', $event)" @review="review" @basis="emit('basis', $event)" />
   <CadRoomEditor v-if="editing" ref="editor" v-bind="props" :writable="editable && !busy" :groups="catalog.groups"
-    :room-id="activeId" :initial-group="matching.length === 1 ? matching[0]?.id : undefined"
-    @close="editing = false" @select="emit('select')" @point="emit('point')" @fit="emit('fit', $event)" @restore="emit('restore', $event)"
+    :room-id="activeId" :initial-result="draft" :initial-group="batch ? batchGroup : matching.length === 1 ? matching[0]?.id : undefined"
+    @close="leaveEditor" @select="emit('select')" @point="emit('point')" @fit="emit('fit', $event)" @restore="emit('restore', $event)"
     @basis="emit('basis', $event)" @saved="saved" />
-  <section v-else-if="!picking" class="manager" :class="{ compact }" aria-label="房间管理">
+  <section v-else-if="!picking && !batch" class="manager" :class="{ compact }" aria-label="房间管理">
     <header>
       <strong>房间管理 · {{ rows.length }}</strong>
       <button v-if="!compact" aria-label="刷新房间列表" :disabled="busy" @click="run(refresh)"><ElIcon><Refresh /></ElIcon></button>
@@ -206,6 +246,7 @@ onBeforeUnmount(() => controller.abort())
         <p v-if="!editable">{{ catalog.current ? '只读模式' : '历史主图，仅可查看' }}</p>
         <div class="actions">
           <button v-if="editable && !showGroups" class="primary" :disabled="busy" @click="open()">＋ 新增房间</button>
+          <button v-if="editable && !showGroups" :disabled="busy" @click="startBatch">批量识别</button>
           <button :disabled="busy" @click="showGroups = !showGroups">{{ showGroups ? '返回房间列表' : '分组管理' }}</button>
         </div>
         <RoomGroups v-if="showGroups" ref="groupsPanel" :catalog="catalog" :writable="editable" :busy="busy"

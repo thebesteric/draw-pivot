@@ -3,7 +3,7 @@ from uuid import UUID
 from sqlalchemy import select, tuple_
 
 from backend.repositories.base import Repository
-from backend.storage.schema import DrawingScope, Message, MessageFile, ProjectFile, ProjectRoom
+from backend.storage.schema import DrawingScope, Message, MessageFile, PlanReview, ProjectFile, ProjectRoom
 
 
 class WorkspaceRepository(Repository):
@@ -24,6 +24,13 @@ class WorkspaceRepository(Repository):
         return await self.db.scalar(select(ProjectRoom).where(
             ProjectRoom.project_id == project_id, ProjectRoom.file_id == file_id, ProjectRoom.id == room_id
         ))
+
+    async def plan_reviews(self, project_id: UUID, file_id: UUID, keys: list[str]) -> dict[str, PlanReview]:
+        """仅加载该主图可见分区的复核，锁内重读使用数据库当前版本。"""
+        if not keys:
+            return {}
+        stmt = select(PlanReview).where(PlanReview.project_id == project_id, PlanReview.file_id == file_id, PlanReview.region_key.in_(keys))
+        return {row.region_key: row for row in await self.db.scalars(stmt.execution_options(populate_existing=True))}
 
     async def room_groups(self, project_id: UUID, file_id: UUID) -> list[DrawingScope]:
         """按创建顺序列出指定版本的分组，保留尚未分配房间的空组。"""

@@ -57,6 +57,7 @@ def test_schema_registry():
         "b_project_files",
         "b_project_rooms",
         "b_drawing_scopes",
+        "b_plan_reviews",
         "r_message_files",
         "b_messages",
         "b_revisions",
