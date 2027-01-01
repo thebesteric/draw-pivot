@@ -14,6 +14,8 @@ npm --prefix frontend ci
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
+如果后端运行在 macOS 或 Linux 上，首次预览 DWG 前请在仓库根目录执行 `uv run --locked python -m scripts.install_libredwg`。`uv sync` 不会编译图纸转换器。所需的编译工具和系统安装方式见 [DWG 图纸预览](#dwg-图纸预览)。
+
 将 PostgreSQL 服务的连接信息填入根目录 `.env`。首次配置时，运行以下命令为留空的 `JWT_SECRET_KEY` 生成独立随机密钥，已有密钥会保留。多实例部署时，同一环境的 API 实例需要使用相同密钥。
 
 ```powershell
@@ -77,7 +79,12 @@ uv sync --locked
 uv run --locked python -m scripts.install_libredwg
 ```
 
-也可直接使用系统安装的 LibreDWG。例如 macOS 可执行 `brew install libredwg`，确保启动后端的环境能通过 PATH 找到 `dwg2dxf`。显式指定 `CAD_DWG2DXF_PATH` 时路径必须有效。旧配置若指向 `libs/libredwg/dwg2dxf.exe`，请移除该覆盖或改为 `libs/libredwg/windows-x64/dwg2dxf.exe`。缺少转换器时仍能保存和下载原件。
+也可直接使用系统安装的 LibreDWG。例如 macOS 可执行 `brew install libredwg`，确保启动后端的环境能通过 PATH 找到 `dwg2dxf`。
+
+若提示「图纸解析服务不可用，请检查服务端 LibreDWG 配置」，仍可保存和下载原件。请在运行后端的机器上检查以下两项。
+
+- 运行上面的安装命令，确认双向转换验证通过。若只是缺少项目内的转换器，补装后直接点击「重试解析」即可，无需重新上传。
+- 检查 `CAD_DWG2DXF_PATH`。显式路径优先于自动查找。Mac 上请移除指向 Windows `.exe` 的配置。Windows x64 上可将旧路径 `libs/libredwg/dwg2dxf.exe` 更新为 `libs/libredwg/windows-x64/dwg2dxf.exe`。修改配置后重启后端。
 
 1. 选择「上传主图」，可用 [餐厅示例](backend/tests/fixtures/dining.dwg) 试用。打开 DWG 时自动预检，点「诊断」检查版本、图层、布局、外参和未显示对象。补充 DWG 可单独预览，正式评估仍需主图。
 2. 滚轮缩放，拖动平移，点击图元查看源句柄和图层。用放大镜按句柄、图层、类型或文字查找。点「框选」后向任意方向拖动，选区边缘可吸附外框。示例整图为 6000 × 4200 mm。

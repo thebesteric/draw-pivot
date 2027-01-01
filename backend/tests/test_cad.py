@@ -2,16 +2,19 @@
 
 import asyncio
 import hashlib
+import json
+import subprocess
 import sys
 import time
 from pathlib import Path
 
 import ezdxf
 import pytest
+from ezdxf.fonts.font_manager import FontManager
 
 from backend.adapters.cad.adapter import LibreDwgAdapter
 from backend.adapters.cad.reader import DwgReader, converter
-from backend.core.config import Settings, get_settings
+from backend.core.config import ROOT, Settings, get_settings
 from backend.domain.cad import Bounds
 from backend.services.errors import Conflict, InvalidMaterial, StorageUnavailable
 from backend.tests.test_projects import PROJECTS, project_api, requires_db
@@ -111,6 +114,26 @@ def test_extract_visible_geometry(tmp_path):
     assert document.report.dependencies == ["EXT"]
     assert document.report.unsupported_objects == ["XLINE"]
     assert {i.code for i in document.report.issues if "generate" in i.blocks} == {"XREF_UNRESOLVED", "PARTIAL_GEOMETRY"}
+
+
+def test_worker_isolates_font_cache(tmp_path, monkeypatch):
+    """用新进程验证导入 ezdxf 前已隔离字体索引，升级后仍能识别空索引格式。"""
+    host_cache = tmp_path / "host-cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(host_cache))
+    (tmp_path / "source.dwg").write_bytes(b"AC1032")
+    doc = ezdxf.new()
+    doc.modelspace().add_text("餐厅")
+    doc.saveas(tmp_path / "source.dxf")
+    subprocess.run(
+        [sys.executable, "-m", "backend.adapters.cad.worker", str(tmp_path), "fixture", "100", "1000"],
+        cwd=ROOT,
+        check=True,
+        timeout=30,
+    )
+    assert not (host_cache / "ezdxf").exists()
+    cache = tmp_path / ".cache" / "ezdxf" / "font_manager_cache.json"
+    assert json.loads(cache.read_text(encoding="utf-8")) == json.loads(FontManager().dumps())
+    assert json.loads((tmp_path / "preview.json").read_bytes())["entities"][0]["text"] == "餐厅"
 
 
 def test_worker_limits(tmp_path):
