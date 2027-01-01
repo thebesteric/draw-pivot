@@ -620,6 +620,67 @@ test('批量识别选区、整图、未闭合复核与确认后去重', async ({
   await expect(page.getByLabel('选择 会议室')).toHaveCount(1)
 })
 
+test('相邻疑点合并后可逐点定位、视觉复核与校正', async ({ page }) => {
+  test.setTimeout(120000)
+  await page.setViewportSize({ width: 1500, height: 950 })
+  await login(page, TEST_USER)
+  await create(page, '相邻疑点 ' + randomUUID().slice(0, 6))
+  await page.getByRole('button', { name: '上传资料', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('input[type=file]').setInputFiles('../backend/tests/fixtures/room_metric.dwg')
+  await dialog.getByRole('button', { name: '确认上传' }).click()
+  await expect(page.getByLabel('模型空间底图')).toBeVisible({ timeout: 45000 })
+  await page.getByRole('button', { name: '房间管理' }).click()
+  await page.getByRole('button', { name: '批量识别' }).click()
+  // 在真实内环旁补一个重复定位点，夹入普通候选以核对下标。第二轮模拟旧接口。
+  let scans = 0
+  await page.route('**/rooms/recognize-batch', async route => {
+    const response = await route.fetch()
+    const json = await response.json()
+    const items = json.data.items as import('../src/api/room').BatchItem[]
+    const ring = items.find(i => i.review_sources?.includes('3C'))!
+    const candidate = items.find(i => !i.reason)!
+    json.data.items = [
+      { ...ring, seed: [414.9, 20], bounds: { min: [414, 19], max: [416, 21] } },
+      candidate, { ...ring, seed: [415, 20], bounds: { min: [413, 19], max: [417, 21] } },
+    ]
+    if (++scans === 1) json.data.review_groups = [[0, 2]]
+    else delete json.data.review_groups
+    await route.fulfill({ response, json })
+  })
+  const points: number[][] = []
+  await page.route('**/rooms/review-vision', async route => {
+    points.push(route.request().postDataJSON().scope.point)
+    await route.fulfill({ json: { succeed: true, data: { status: 'disabled' } } })
+  })
+  const batch = page.getByRole('region', { name: '批量房间识别' })
+  await batch.getByText('识别整图').click()
+  await expect(batch).toContainText('候选 1', { timeout: 30000 })
+  await batch.getByText('待复核 1').click()
+  await expect(batch).toContainText('2 个定位点合并为 1 个复核区域')
+  await expect(batch.getByText(/定位内环 3C/)).toHaveCount(1)
+  const marker = page.getByLabel('批量识别叠图').locator('rect')
+  await expect(marker).toHaveAttribute('x', '414')
+  const choice = batch.getByLabel('选择复核定位点')
+  await choice.selectOption('1')
+  await expect(marker).toHaveAttribute('x', '413')
+  await batch.getByText('定位', { exact: true }).click()
+  await batch.getByText('展开清单').click()
+  expect(points).toHaveLength(0)
+  await batch.getByText('视觉复核', { exact: true }).click()
+  await expect(batch).toContainText('视觉复核已关闭')
+  expect(points).toEqual([[415, 20]])
+  const request = page.waitForRequest('**/rooms/recognize-point')
+  await batch.getByText('校正', { exact: true }).click()
+  expect((await request).postDataJSON().point).toEqual([415, 20])
+  await page.getByRole('button', { name: '返回批量识别' }).click()
+  await expect(choice).toHaveValue('1')
+  await batch.getByText('识别整图').click()
+  await batch.getByText('待复核 2').click()
+  await expect(choice).toHaveCount(0)
+  await expect(marker).toHaveCount(2)
+})
+
 test('误分层图元排除、恢复与房间快照隔离', async ({ page }) => {
   test.setTimeout(120000)
   await page.setViewportSize({ width: 1500, height: 950 })
@@ -632,6 +693,49 @@ test('误分层图元排除、恢复与房间快照隔离', async ({ page }) => 
   const svg = page.getByLabel('模型空间底图')
   await expect(svg).toBeVisible({ timeout: 45000 })
   await page.getByRole('button', { name: '房间管理' }).click()
+  // 用本地建议模拟模型，验证批量定位点、手动刷新、无结论与原始冲突互不覆盖。
+  let calls = 0
+  let resume!: () => void
+  const delayed = new Promise<void>(resolve => { resume = resolve })
+  await page.route('**/rooms/review-vision', async route => {
+    const input = route.request().postDataJSON()
+    expect(input.source).toBe('3C')
+    expect(input.scope.point).toHaveLength(2)
+    const n = ++calls
+    expect(input.refresh).toBe(n === 2 || n === 3)
+    if (n === 4) await delayed
+    const finding = { category: n === 2 ? 'unknown' : 'other_furniture', evidence: '独立矩形', uncertainty: '需人工核对' }
+    const before = { corners: 4, area_mm2: null, doors_mm: [], windows_mm: [] }
+    const trial = n === 2 ? null : {
+      status: 'candidate', before, after: { ...before, area_mm2: 24_000_000 },
+      boundary_changed: false, openings_changed: false, issues: [], notices: ['NO_NAME'],
+    }
+    await route.fulfill({ json: { succeed: true, data: {
+      status: n === 2 ? 'unknown' : 'ready', cache: n === 2 ? 'refresh' : 'miss', finding, trial,
+    } } })
+  })
+  await page.getByRole('button', { name: '批量识别' }).click()
+  const batch = page.getByRole('region', { name: '批量房间识别' })
+  await batch.getByRole('button', { name: '识别整图' }).click()
+  await batch.getByRole('button', { name: /待复核 \d/ }).click()
+  await expect(batch.getByText(/定位内环 3C/).first()).toBeVisible()
+  expect(calls).toBe(0)
+  await batch.getByRole('button', { name: '视觉复核', exact: true }).first().click()
+  await expect(batch).toContainText('可能是其他家具')
+  await expect(batch.getByLabel('家具排除试算')).toContainText('无原面积可比')
+  await expect(batch.getByRole('button', { name: '进入单间核对' })).toBeEnabled()
+  await expect(batch.getByRole('button', { name: '排除并重新识别' })).toHaveCount(0)
+  await batch.getByRole('button', { name: '刷新视觉建议' }).click()
+  await expect(batch).toContainText('暂不能判断用途')
+  await expect(batch.getByLabel('家具排除试算')).toHaveCount(0)
+  await batch.getByRole('button', { name: '刷新视觉建议' }).click()
+  await batch.getByRole('button', { name: '进入单间核对' }).click()
+  await expect(page.getByLabel('待复核图元').locator('.mark')).toHaveCount(4)
+  await expect(page.getByRole('region', { name: '单房间识别与校正' })).toContainText('已排除 0')
+  await page.getByRole('button', { name: '返回批量识别' }).click()
+  await batch.getByText('返回列表').click()
+  // 上一步只放大内环，恢复整图后再点内环外的室内定位点。
+  await page.getByLabel('适应窗口').click()
   await page.getByRole('button', { name: /新增房间/ }).click()
   const room = page.getByRole('region', { name: '单房间识别与校正' })
   /** 按当前视口将样图米制坐标映射到屏幕，避免固定分辨率误点。 */
@@ -645,11 +749,16 @@ test('误分层图元排除、恢复与房间快照隔离', async ({ page }) => 
   await room.getByRole('button', { name: '点选房间' }).click()
   await clickAt(415, 20)
   await expect(room).toContainText('内部闭环', { timeout: 30000 })
+  await room.getByRole('button', { name: '视觉复核', exact: true }).click()
+  await expect.poll(() => calls).toBe(4)
+  await expect(room).toContainText('正在复核')
   await room.getByRole('button', { name: '核对并排除 3C' }).click()
   await expect(page.getByLabel('待复核图元').locator('.mark')).toHaveCount(4)
   await room.getByRole('button', { name: '排除并重新识别' }).click()
   await expect(room).toContainText('24.00 m²')
+  resume()
   await room.getByRole('button', { name: '重新识别' }).click()
+  await expect(room).not.toContainText('独立矩形')
   await expect(room.getByText('已排除 3C', { exact: true })).toBeEnabled()
   await room.getByLabel('房间名称').fill('内环核对')
   await room.getByRole('button', { name: '确认保存' }).click()
@@ -661,6 +770,18 @@ test('误分层图元排除、恢复与房间快照隔离', async ({ page }) => 
   await room.getByRole('button', { name: '恢复并重新识别' }).click()
   await expect(room).toContainText('内部闭环')
   await expect(room.getByRole('button', { name: '确认保存' })).toBeDisabled()
+  // 试算和高亮均不改变原始排除清单，沿用人工确认后才能更新草稿，恢复时保留手填房名。
+  await room.getByRole('button', { name: '视觉复核', exact: true }).click()
+  await expect(room.getByLabel('家具排除试算')).toContainText('24 m²')
+  await room.getByRole('button', { name: '高亮并核对试算图元' }).click()
+  await expect(room).toContainText('已排除 0')
+  await expect(room.getByRole('button', { name: '确认保存' })).toBeDisabled()
+  await room.getByRole('button', { name: '排除并重新识别' }).click()
+  await expect(room.getByLabel('房间名称')).toHaveValue('内环核对')
+  await room.getByRole('button', { name: '已排除 3C' }).click()
+  await room.getByRole('button', { name: '恢复并重新识别' }).click()
+  await expect(room).toContainText('内部闭环')
+  await expect(room.getByLabel('房间名称')).toHaveValue('内环核对')
   // 恢复只改变草稿。图上选中任一条边即可核对整条多段线并再次排除。
   await room.getByRole('button', { name: '图上选取' }).click()
   await expect(page.getByLabel('选择误分层图元')).toBeVisible()

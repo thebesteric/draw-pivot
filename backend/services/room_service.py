@@ -11,6 +11,7 @@ from backend.domain.room_batch import BatchRequest, BatchResult, scan_rooms
 from backend.domain.room_plans import PlanRegion, PlanRequest, PlanResult, detect_plans
 from backend.domain.room_recognition import RoomError, analyze
 from backend.domain.room_search import search_room
+from backend.domain.room_trial import ExclusionTrial, exclusion_trial
 from backend.schemas.room import (
     GroupBasis,
     GroupEdit,
@@ -23,9 +24,11 @@ from backend.schemas.room import (
     RoomConfirm,
     RoomDetail,
 )
+from backend.schemas.room_vision import VisionRequest, VisionReview
 from backend.services.cad_service import CadService
 from backend.services.errors import Conflict, InvalidMaterial, NotFound
 from backend.services.preview_cache import PreviewCache
+from backend.services.room_vision import VisionReviews
 from backend.storage.preview_cache import CachedPreview
 from backend.storage.schema import DrawingScope, PlanReview, ProjectRoom
 
@@ -44,6 +47,20 @@ def evaluate(cache: PreviewCache, entry: CachedPreview, scope: RoomScope | RoomP
         raise InvalidMaterial(str(exc), "Invalid room analysis input.") from exc
     except (GEOSException, ArithmeticError, ValueError) as exc:
         raise InvalidMaterial("ROOM_BOUNDARY", "Room geometry cannot be evaluated.") from exc
+
+
+def evaluate_trial(cache: PreviewCache, entry: CachedPreview, request: VisionRequest, original: RoomResult) -> ExclusionTrial:
+    """仅使用本次已校验的预览做试算，计算失败时仍允许查看原始疑点与模型依据。"""
+
+    def recognize(scope: RoomPoint | RoomScope) -> RoomResult:
+        """沿用原点选扩圈、框选和手动排除校验，不复用其他选区的结果。"""
+        return evaluate(cache, entry, scope, None)
+
+    try:
+        evidence = cache.room_index(entry).collect(original.scope)
+        return exclusion_trial(original, request.scope, request.source, evidence, recognize)
+    except (InvalidMaterial, GEOSException, ArithmeticError, ValueError):
+        return ExclusionTrial(status="unavailable")
 
 
 def evaluate_plans(cache: PreviewCache, entry: CachedPreview, request: PlanRequest) -> PlanResult:
@@ -69,7 +86,9 @@ def evaluate_batch(
     try:
         index = cache.room_index(entry)
         length = index.reference_length(request.calibration.entity_id) if request.calibration else None
-        return scan_rooms(request, entry.drawing.report.bounds_source, index.collect, length, existing, expected_scale)
+        return scan_rooms(
+            request, entry.drawing.report.bounds_source, index.collect, length, existing, expected_scale, plan_evidence=index.plan_evidence
+        )
     except RoomError as exc:
         if str(exc) == "SCOPE_SCALE":
             raise Conflict("SCOPE_SCALE", "Inconsistent drawing scale.") from exc
@@ -220,10 +239,52 @@ class RoomService:
 
     async def recognize(self, project_id: UUID, file_id: UUID, scope: RoomScope | RoomPoint, shape: RoomShape | None = None) -> RoomResult:
         """点选、框选及校正共用最新主图检查，此处不保存候选或锁定项目。"""
+        result, _ = await self._analyze(project_id, file_id, scope, shape)
+        return result
+
+    async def _analyze(
+        self, project_id: UUID, file_id: UUID, scope: RoomScope | RoomPoint, shape: RoomShape | None = None
+    ) -> tuple[RoomResult, CachedPreview]:
+        """保留本次分析的同一份已校验预览，避免裁图时二次加载不同快照。"""
         if not await self._main(project_id, file_id):
             raise Conflict("ROOM_STALE", "A newer main drawing exists.")
         entry, _ = await self.cad.preview(project_id, file_id)
-        return await to_thread.run_sync(evaluate, self.cad.cache, entry, scope, shape)
+        result = await to_thread.run_sync(evaluate, self.cad.cache, entry, scope, shape)
+        return result, entry
+
+    async def _review_context(self, project_id: UUID, file_id: UUID, request: VisionRequest, scale: float) -> None:
+        """核验当前主图所属分组及标定，不允许跨组读取缓存或按过期比例复核。"""
+        # 发起外部推断沿用房间编辑权限，复核不写项目，不锁定其他编辑者。
+        project, _ = await self.workspace.projects.require_access(project_id, write=True, lock=False)
+        self.workspace.ensure_open(project)
+        if not await self._main(project_id, file_id):
+            raise Conflict("ROOM_STALE", "A newer main drawing exists.")
+        groups = {g.id: g for g in await self.repo.room_groups(project_id, file_id)}
+        if groups or request.group_id is not None:
+            group = require_group(groups, request.group_id)
+            if group.version != request.group_version:
+                raise Conflict("SCOPE_CONFLICT", "Drawing group changed.")
+            if group.basis and not isclose(group.basis["to_mm"][0], scale, rel_tol=1e-9):
+                raise Conflict("SCOPE_SCALE", "Inconsistent drawing scale.")
+        # 不在模型调用或等待并发结果期间占用数据库连接和事务。
+        await self.workspace.db.rollback()
+
+    async def review_vision(self, project_id: UUID, file_id: UUID, request: VisionRequest, reviews: VisionReviews) -> VisionReview:
+        """单间和批量定位点都重新提取内环。复核仅返回建议，不更新房间与排除清单。"""
+        # 先按主图访问权限复算，不能用客户端指定的任意图元路径裁图。
+        result, entry = await self._analyze(project_id, file_id, request.scope)
+        if not result.to_mm or not any(target.source == request.source for target in result.review_targets):
+            raise InvalidMaterial("ROOM_REVIEW_TARGET", "Target is not an eligible inner ring.")
+        scale = result.to_mm[0]
+        await self._review_context(project_id, file_id, request, scale)
+        review = await reviews.review(project_id, file_id, request, entry.drawing, scale)
+        # 同一实例可能被不同点位、选区或排除清单引用。只复用视觉建议，试算永远按当前上下文重做。
+        if review.finding and review.finding.category in {"coffee_table", "other_furniture"}:
+            trial = await to_thread.run_sync(evaluate_trial, self.cad.cache, entry, request, result)
+            review = review.model_copy(update={"trial": trial})
+        # 推断中可能撤销项目权限、上传新图或更换分组基准，迟到建议也要重新校验。
+        await self._review_context(project_id, file_id, request, scale)
+        return review
 
     async def plans(self, project_id: UUID, file_id: UUID, request: PlanRequest) -> PlanResult:
         """只读检测已授权的当前主图，检测结果与用户尚未指定的分组无关。"""

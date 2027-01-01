@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { errorMessage } from '../api'
 import PlanTitleReview from './PlanTitleReview.vue'
+import RoomVisionReview from './RoomVisionReview.vue'
 import { roomApi, type BatchItem, type BatchResult, type Calibration, type DrawingGroup, type PlanResult, type ReviewTarget, type RoomResult } from '../api/room'
 import type { Bounds } from '../types/cad'
 
@@ -21,7 +22,7 @@ const props = defineProps<{
 defineOptions({ inheritAttrs: false })
 const groupId = defineModel<string>('groupId')
 const emit = defineEmits<{
-  close: []; select: []; fit: [value: Bounds]; review: [value: RoomResult]
+  close: []; select: []; fit: [value: Bounds]; review: [value: RoomResult, source?: string]
   basis: [value: NonNullable<DrawingGroup['basis']>]
 }>()
 const controller = new AbortController()
@@ -104,8 +105,23 @@ const ready = computed(() => !props.disabled && !progress.value && (!props.group
   && props.unit && (props.unit !== 'custom' || props.calibration))
 const items = computed(() => result.value?.items ?? [])
 const candidates = computed(() => items.value.filter(item => !item.reason))
-const issues = computed(() => items.value.filter(item => !!item.reason))
-const visible = computed(() => pending.value ? issues.value : candidates.value)
+const pointCount = computed(() => items.value.length - candidates.value.length)
+const choices = ref<Record<number, number>>({})
+const issues = computed(() => {
+  // 只折叠服务端明确关联的点。按首个点在原清单中的位置编号，切换组内点时编号不变。
+  const grouped = new Map<number, number[]>()
+  for (const group of result.value?.review_groups ?? []) {
+    for (const index of group) grouped.set(index, group)
+  }
+  return items.value.flatMap((item, index) => {
+    if (!item.reason) return []
+    const group = grouped.get(index) ?? [index]
+    if (group[0] !== index) return []
+    const members = group.map(i => items.value[i])
+    return [{ item: members[choices.value[index] ?? 0], members, index }]
+  })
+})
+const visible = computed(() => pending.value ? issues.value : candidates.value.map((item, index) => ({ item, members: [item], index })))
 const evidence: Record<string, string> = {
   COLUMN: '柱边', FRAME: '边框与开启弧', REVEAL: '对侧洞口', SWING: '门扇',
   GLAZING: '组合窗框', SEAM: '共线微缝', JUNCTION: '垂直接头',
@@ -113,7 +129,10 @@ const evidence: Record<string, string> = {
 const reasons: Record<string, string> = {
   POINT_CONFLICT: '内部闭环、隔墙或房名冲突',
   POINT_ON_WALL: '定位点在墙上',
-  POINT_TOO_SMALL: '可能是墙带或构件',
+  POINT_TOO_SMALL: '小空间或构件，请核对',
+  POINT_COLUMN: '柱体与房间轮廓重叠',
+  POINT_SHAFT: '疑似井道',
+  POINT_WALL_BAND: '疑似不规则墙带',
   POINT_TOO_LARGE: '可能是整层外框',
   POINT_NO_WALLS: '附近缺少直墙',
   POINT_SEARCH_LIMIT: '未找到闭合边界',
@@ -125,6 +144,7 @@ const reasons: Record<string, string> = {
 /** 切换楼层方案或标定时清除上一轮的叠图和错误。 */
 function reset() {
   result.value = undefined
+  choices.value = {}
   active.value = undefined
   error.value = ''
 }
@@ -190,11 +210,11 @@ watch(() => props.disabled, disabled => {
 defineExpose({ rescan })
 
 /** 仅在打开指定条目时请求墙段和来源，不传递任何其他房间的排除信息。 */
-function review(item: BatchItem) {
+function review(item: BatchItem, source?: string) {
   active.value = item
   void run('正在读取房间证据…', async () => {
     const value = await api.recognizePoint({ ...basis.value, point: item.seed })
-    return () => emit('review', value)
+    return () => emit('review', value, source)
   })
 }
 
@@ -203,6 +223,15 @@ function targetsFor(item: BatchItem): ReviewTarget[] {
   const targets = result.value?.review_targets
   if (!targets) return []
   return (item.review_sources ?? []).flatMap(source => Object.hasOwn(targets, source) ? [targets[source]] : [])
+}
+
+/** 切换组内原始点时保留清单，叠图、内环和单间校正跟随同一定位点。 */
+function choosePoint(index: number, members: BatchItem[], event: Event) {
+  const selected = (event.target as HTMLSelectElement).selectedIndex
+  if (!members[selected]) return
+  choices.value[index] = selected
+  active.value = members[selected]
+  emit('fit', active.value.bounds)
 }
 
 /** 定位时收起列表，留出主图核对空间。 */
@@ -231,7 +260,7 @@ onBeforeUnmount(() => controller.abort())
     </svg>
     <svg v-if="visible.length" class="batch-map" aria-label="批量识别叠图" :viewBox="view.join(' ')">
       <g transform="scale(1 -1)" :color="pending ? '#c45917' : '#057764'">
-        <g v-for="(item, i) in visible" :key="i" stroke="currentColor" fill="currentColor"
+        <g v-for="({ item }, i) in visible" :key="i" stroke="currentColor" fill="currentColor"
           :stroke-width="active === item ? 4 : 2" :fill-opacity="active === item ? .26 : .10">
           <polygon v-if="item.shape" :points="item.shape.boundary.map(p => p.join(',')).join(' ')" vector-effect="non-scaling-stroke" />
           <rect v-else :x="item.bounds.min[0]" :y="item.bounds.min[1]" :width="item.bounds.max[0] - item.bounds.min[0]"
@@ -299,21 +328,36 @@ onBeforeUnmount(() => controller.abort())
           </div>
           <p v-if="result.truncated" role="alert">部分区域超过分析上限，请缩小范围后重试。</p>
           <p v-if="pending && issues.length">疑点可能来自原图标注、设计或识别偏差，请对照原图核实。</p>
+          <p v-if="pending && pointCount > issues.length" class="evidence">
+            {{ pointCount }} 个定位点合并为 {{ issues.length }} 个复核区域，可切换原始定位点。
+          </p>
           <div class="tabs">
             <button :aria-pressed="!pending" @click="pending = false">候选 {{ candidates.length }}</button>
             <button :aria-pressed="pending" @click="pending = true">待复核 {{ issues.length }}</button>
           </div>
           <p v-if="!visible.length">{{ pending ? '暂无待复核区域。' : '没有新增候选，请查看待复核区域或调整范围。' }}</p>
-          <article v-for="(item, i) in visible" :key="i" :class="{ active: active === item }">
+          <article v-for="({ item, members, index }, i) in visible" :key="i" :class="{ active: active === item }">
             <div>
               <strong>{{ i + 1 }} · {{ item.name || (item.reason ? '未确认区域' : '未命名房间') }}</strong>
+              <label v-if="members.length > 1" class="points">
+                同一区域 · {{ members.length }} 个定位点
+                <select aria-label="选择复核定位点" :value="choices[index] ?? 0" :disabled="!!progress"
+                  @change="choosePoint(index, members, $event)">
+                  <option v-for="(point, n) in members" :key="n" :value="n">
+                    {{ n + 1 }} · {{ point.seed.map(v => +v.toFixed(3)).join(', ') }}
+                  </option>
+                </select>
+              </label>
               <span v-if="item.area_mm2 != null">{{ (item.area_mm2 / 1e6).toFixed(2) }} m²</span>
               <span v-if="item.label_hints?.length">房名待核 · {{ item.label_hints.join('、') }}</span>
               <span v-if="item.checks?.length" class="evidence">请核对{{ item.checks.map(code => evidence[code] || '边界').join('、') }}</span>
-              <button v-for="target in targetsFor(item)" :key="target.source" class="ring-target"
-                @click="locate(item, target.bounds)">
-                定位内环 {{ target.source }} · {{ Math.round(target.size_mm[0]) }} × {{ Math.round(target.size_mm[1]) }} mm
-              </button>
+              <template v-for="ring in targetsFor(item)" :key="ring.source">
+                <button class="ring-target" @click="locate(item, ring.bounds)">
+                  定位内环 {{ ring.source }} · {{ Math.round(ring.size_mm[0]) }} × {{ Math.round(ring.size_mm[1]) }} mm
+                </button>
+                <RoomVisionReview :project-id="projectId" :file-id="fileId" :source="ring.source"
+                  :scope="{ ...basis, point: item.seed }" :group="target" :disabled="!ready || suspended" @inspect="review(item, $event)" />
+              </template>
               <small v-if="item.reason">{{ reasons[item.reason] || '需要人工复核' }}</small>
             </div>
             <button @click="locate(item)">定位</button>
@@ -360,6 +404,7 @@ article.active { background: var(--tint); }
 article div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 span, small { display: block; }
 .evidence { color: var(--green); font-size: 12px; }
+.points { display: block; margin: 5px 0; font-size: 12px; }
 small, [role=alert] { color: #b94b19; font-size: 12px; }
 p { margin: 6px 0; }
 </style>

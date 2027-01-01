@@ -11,7 +11,10 @@ from shapely.ops import polygonize
 
 from backend.domain.cad import Bounds
 from backend.domain.room import DrawingBasis, Point, ReviewTarget, RoomPoint, RoomScope, RoomShape
-from backend.domain.room_recognition import Evidence, RoomError, scale_for, wall_geometry
+from backend.domain.room_plans import PlanEvidence, PlanRequest, detect_plans
+from backend.domain.room_recognition import Evidence, RoomError, has_door, scale_for, wall_geometry
+from backend.domain.room_review_groups import ReviewGroups
+from backend.domain.room_screening import CLEARANCE_MM, undersized
 from backend.domain.room_search import search_room
 from backend.domain.room_walls import WallTolerance, prepare_walls
 
@@ -56,6 +59,7 @@ class BatchResult(BaseModel):
 
     selection: Bounds = Field(description="实际扫描的源图范围")
     items: list[BatchItem] = Field(default_factory=list, description="按区域去重的候选及待复核项")
+    review_groups: list[list[int]] = Field(default_factory=list, description="本轮重复疑点组，每组按顺序引用 items 的零基下标，单点不列入")
     review_targets: dict[str, ReviewTarget] = Field(default_factory=dict, description="仅在当前主图和分组的本次扫描内按实例路径去重的复核对象")
     existing_count: int = Field(default=0, description="同楼层同方案内跳过的已确认房间数")
     truncated: bool = Field(default=False, description="是否因资源限制未能完整扫描")
@@ -112,8 +116,9 @@ def discover(scope: RoomScope, collect: Callable[[RoomScope], Evidence], scale: 
         if not region.intersects(face):
             continue
         names = take_labels(face)
-        inner = face.buffer(-250 / scale)
-        if not names and (inner.is_empty or face.area * scale**2 < 1_000_000):
+        inner = face.buffer(-CLEARANCE_MM / scale)
+        # 保留有明确门洞的小间供人工核对，点选仍执行面积下限。避开无净宽的墙带和柱体。
+        if not names and undersized(face, inner, scale) and (inner.is_empty or not has_door(face.simplify(0), prepared, tolerance)):
             continue
         point = (inner if not inner.is_empty else face).representative_point().coords[0]
         if names and face.boundary.distance(Position(names[0][0])) > tolerance.distance:
@@ -125,7 +130,7 @@ def discover(scope: RoomScope, collect: Callable[[RoomScope], Evidence], scale: 
         if chain.is_closed or len(chain.coords) < 4 or not region.covers(chain):
             continue
         envelope = chain.envelope
-        if envelope.area * scale**2 < 1_000_000 or envelope.buffer(-250 / scale).is_empty:
+        if undersized(envelope, envelope.buffer(-CLEARANCE_MM / scale), scale):
             continue
         if Position(chain.coords[0]).distance(Position(chain.coords[-1])) > 3000 / scale:
             continue
@@ -153,6 +158,8 @@ def scan_rooms(
     reference_length: float | None,
     existing: list[RoomShape],
     expected_scale: float | None = None,
+    *,
+    plan_evidence: Callable[[], PlanEvidence] | None = None,
 ) -> BatchResult:
     """只读枚举目标分组的可用候选，局部重叠留给设计师逐间判断。"""
     selection = request.selection or drawing
@@ -173,6 +180,7 @@ def scan_rooms(
     seen = set()
     found = set()
     result = BatchResult(selection=selection)
+    reviews = ReviewGroups(scale)
     for probe in discover(scope, collect, scale):
         # 分区交界处可能同时发现完整闭合面和同位置文字，先合并种子，核验后再按轮廓去重。
         if not window.covers(Position(probe.seed)):
@@ -186,7 +194,6 @@ def scan_rooms(
         seen.add(key)
         seeds.add(probe.seed)
         item = BatchItem(seed=probe.seed, bounds=bounds_of(probe.region.intersection(window)), name=probe.name)
-        targets = []
         try:
             if probe.dense:
                 raise RoomError("ROOM_TOO_DENSE")
@@ -197,10 +204,10 @@ def scan_rooms(
                 raise
             result.truncated = True
             item.reason = "ROOM_TOO_DENSE"
+            single = None
         else:
             if not single.shape.boundary:
-                targets = single.review_targets
-                item.label_hints = [issue.label for issue in single.issues if issue.label]
+                item.label_hints = [issue.label for issue in single.issues if issue.code == "LABELS" and issue.label]
                 if item.label_hints:
                     item.name = ""
                 item.reason = next((code for code in single.notices if code.startswith("POINT_")), "COMPLEX_BOUNDARY")
@@ -231,9 +238,16 @@ def scan_rooms(
             skipped.update(matches)
         else:
             # 跳过已确认区域后再登记实例。多个定位点共享同一复核目标，各自的种子及冲突原因保持独立。
-            for target in targets:
-                result.review_targets.setdefault(target.source, target)
-                item.review_sources.append(target.source)
+            if single is not None:
+                for target in single.review_targets:
+                    result.review_targets.setdefault(target.source, target)
+                    item.review_sources.append(target.source)
+                reviews.add(len(result.items), item.seed, item.bounds, item.reason, item.name, single)
             result.items.append(item)
     result.existing_count = len(skipped)
+    # 选区和整图均按同一主图墙网划分平面。缺少全图证据时宁可保留原清单。
+    if drawing and plan_evidence and reviews.repeated():
+        basis = PlanRequest(sha256=request.sha256, unit=request.unit, calibration=request.calibration)
+        plans = detect_plans(basis, drawing, plan_evidence(), reference_length)
+        result.review_groups = reviews.resolve(plans)
     return result

@@ -43,10 +43,11 @@ class ModelReply[T: BaseModel]:
     response_model: str
 
 
-def create_chat_model(settings: ModelSettings, client: httpx.Client, *, allow_http: bool = False) -> ChatOpenAI:
-    """构建可复用的对话模型。调用方管理连接池，普通对话也可直接使用此工厂。"""
-    if (settings.base_url.scheme != "https" and not allow_http) or client.follow_redirects:
-        raise ServiceError("AI_ENDPOINT", "Unexpected model endpoint or redirect policy.")
+def create_chat_model(settings: ModelSettings, client: httpx.Client) -> ChatOpenAI:
+    """按配置的 HTTP 或 HTTPS 地址构建对话模型，调用方管理连接池。"""
+    # 根地址由 ModelSettings 校验，禁止重定向以免请求被转发到其他地址。
+    if client.follow_redirects:
+        raise ServiceError("AI_ENDPOINT", "Model client must not follow redirects.")
     protocol = PROTOCOLS[settings.provider]
     # DeepSeek 路由仅使用 Chat Completions，不向其发送 Responses 专用参数。
     return ChatOpenAI(
@@ -64,12 +65,12 @@ def create_chat_model(settings: ModelSettings, client: httpx.Client, *, allow_ht
 class StructuredModel[T: BaseModel]:
     """绑定任意 Pydantic 输出类型，复用一条无会话历史的 LangChain 调用链。"""
 
-    def __init__(self, settings: ModelSettings, client: httpx.Client, schema: type[T], *, allow_http: bool = False):
+    def __init__(self, settings: ModelSettings, client: httpx.Client, schema: type[T]):
         """只绑定一次输出模式，同一批请求共用模型和 HTTP 连接。"""
         self.settings = settings
         self.schema = schema
         self.protocol = PROTOCOLS[settings.provider]
-        model = create_chat_model(settings, client, allow_http=allow_http)
+        model = create_chat_model(settings, client)
         self.chain = model.with_structured_output(schema, method=self.protocol.method, strict=True, include_raw=True)
 
     def invoke(self, messages: Sequence[BaseMessage]) -> ModelReply[T]:
@@ -97,10 +98,8 @@ class StructuredModel[T: BaseModel]:
 
 
 @contextmanager
-def open_structured_model[T: BaseModel](
-    schema: type[T], settings: ModelSettings | None = None, *, allow_http: bool = False
-) -> Iterator[StructuredModel[T]]:
+def open_structured_model[T: BaseModel](schema: type[T], settings: ModelSettings | None = None) -> Iterator[StructuredModel[T]]:
     """为一次任务按需加载配置，结束或异常时统一释放同步 HTTP 连接。"""
     config = settings if settings is not None else AISettings().resolve()
     with httpx.Client(trust_env=False, follow_redirects=False, timeout=config.timeout_seconds) as client:
-        yield StructuredModel(config, client, schema, allow_http=allow_http)
+        yield StructuredModel(config, client, schema)

@@ -1,6 +1,7 @@
 """在源图分析副本上构造单房间，保留墙线、洞口和房名的证据。"""
 
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from math import isfinite
 
 from shapely import Geometry, LineString, Polygon, box, unary_union
@@ -13,6 +14,7 @@ from backend.domain.room_columns import Column
 from backend.domain.room_diagnostics import boundary_checks, interior_issues, open_issues
 from backend.domain.room_evidence import review_targets
 from backend.domain.room_openings import Symbol
+from backend.domain.room_screening import ShaftOutline, screen_face
 from backend.domain.room_walls import WallNetwork, WallTolerance, prepare_walls
 
 MAX_WALLS = 800
@@ -32,6 +34,7 @@ class Evidence:
     reference_length: float | None = None
     curved: bool = False
     columns: list[Column] = field(default_factory=list)
+    shafts: list[ShaftOutline] = field(default_factory=list)
 
     def connected(self, scale: float | None, excluded: list[str]) -> "Evidence":
         """仅在当前分析副本中接入可验证的柱边，保持缓存与被排除的墙体独立。"""
@@ -63,9 +66,6 @@ def point_rejection(face: Polygon, network: Geometry, scale: float) -> str | Non
     """点选只返回可独立审阅的房间，尺度阈值仅作候选筛查，不限制人工描边。"""
     if face.interiors:
         return "POINT_CONFLICT"
-    # 墙带可能很长，仅检查面积无法识别。要求轮廓至少能容纳直径 500 mm 的圆。
-    if face.area * scale**2 < 1_000_000 or face.buffer(-250 / scale).is_empty:
-        return "POINT_TOO_SMALL"
     if face.area * scale**2 > 250_000_000:
         return "POINT_TOO_LARGE"
     # 悬空隔墙不会参与 polygonize，若内部仍有墙段，外框可能跨越多个未闭合的房间。
@@ -93,6 +93,12 @@ def label_conflicts(face: Polygon, evidence: Evidence) -> list[BoundaryIssue]:
     ]
 
 
+def containing_faces(network: Geometry, region: Polygon, center: Position, tolerance: WallTolerance) -> list[Polygon]:
+    """识别与排除试算共用同一定位点及覆盖约束，不能把搜索框当作外墙。"""
+    window = region.buffer(tolerance.distance)
+    return [face for face in polygonize(network) if face.covers(center) and window.covers(face)]
+
+
 def candidate(
     scope: RoomScope,
     evidence: Evidence,
@@ -117,8 +123,7 @@ def candidate(
     if scope.seed and network.distance(center) <= tolerance.distance:
         notices.append("POINT_ON_WALL")
         return RoomShape()
-    window = region.buffer(tolerance.distance)
-    faces = [face for face in polygonize(network) if face.covers(center) and window.covers(face)]
+    faces = containing_faces(network, region, center, tolerance)
     if not faces:
         issues.extend(open_issues(network, center, prepared, evidence.walls, tolerance.grid, scale))
         notices.append("OPEN_BOUNDARY")
@@ -146,6 +151,14 @@ def candidate(
     if len(points) > 128:
         notices.append("COMPLEX_BOUNDARY")
         return RoomShape()
+    # 先保留内环和分隔冲突，只有唯一完整面才能判断其内部是否有柱体或井道证据。
+    if scale:
+        checks = screen_face(polygon, evidence, scale, tolerance, has_door(polygon, prepared, tolerance), scope.seed is not None)
+        if checks:
+            issues.extend(checks)
+            reason = {"COLUMN_OVERLAP": "POINT_COLUMN", "SHAFT": "POINT_SHAFT", "WALL_BAND": "POINT_WALL_BAND", "SMALL_SPACE": "POINT_TOO_SMALL"}
+            notices.append(reason[checks[0].code] if scope.seed else "STRUCTURE_CONFLICT")
+            return RoomShape()
     labels = [(text, point) for text, point, _ in evidence.labels if polygon.covers(Position(point))]
     if len(labels) > 1:
         # 同名房间也可能分属两间，只有同一位置的重复文字可以视为一处。
@@ -175,6 +188,12 @@ def project_symbol(a: Point, b: Point, symbol: Symbol, tolerance: float) -> tupl
     if start * abs(length) < -tolerance or (end - 1) * abs(length) > tolerance:
         return None
     return max(0.0, start), min(1.0, end)
+
+
+def has_door(face: Polygon, prepared: WallNetwork, tolerance: WallTolerance) -> bool:
+    """仅接受能投影到实际外轮廓上的门洞，不能用附近的门扇或窗线提升小面。"""
+    doors = [symbol for symbol in prepared.symbols if symbol.kind == "door"]
+    return bool(doors) and any(project_symbol(a, b, door, tolerance.distance) for a, b in pairwise(face.exterior.coords) for door in doors)
 
 
 def annotate(shape: RoomShape, evidence: Evidence, symbols: list[Symbol], tolerance: float, automatic: bool, notices: list[str]):

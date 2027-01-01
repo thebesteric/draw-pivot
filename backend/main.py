@@ -106,6 +106,7 @@ _SERVICE_MESSAGES = {
     "SCOPE_OVERLAP": "变更后会与同层同方案的其他房间重叠，请先逐个调整房间分组",
     "PLAN_CONFLICT": "平面范围或复核记录已变化，请刷新分区后重新核对",
     "ROOM_STALE": "主图已更新，请在最新主图中重新框选",
+    "ROOM_REVIEW_TARGET": "当前识别范围中没有可复核的该内环，请重新识别",
     "ROOM_CONFLICT": "房间已被其他人修改，请重新载入已确认版本后再校正",
     "ROOM_EXCLUSION": "排除的图元不在当前范围内或不是可用墙线，请重新定位图元",
     "ROOM_TOO_DENSE": "选区内线段或符号过多，请缩小到单个房间",

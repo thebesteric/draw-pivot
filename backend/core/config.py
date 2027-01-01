@@ -45,6 +45,7 @@ class AISettings(BaseSettings):
     )
 
     ai_provider: Provider = Field(default="openai", description="当前选用的模型提供方")
+    ai_room_vision_enabled: bool = Field(default=True, description="允许设计师主动请求房间内环视觉复核，关闭后仅保留几何与人工复核")
     ai_timeout_seconds: int = Field(
         default=60, ge=1, le=180, validation_alias=AliasChoices("AI_TIMEOUT_SECONDS", "VISION_TIMEOUT_SECONDS"), description="模型请求超时秒数"
     )
@@ -60,7 +61,7 @@ class AISettings(BaseSettings):
     ai_deepseek_api_key: SecretStr = Field(default=SecretStr(""), repr=False, description="DeepSeek 网关凭据，选用时必填")
 
     def resolve(self) -> ModelSettings:
-        """只校验已选配置，不跨提供方回退地址或令牌。"""
+        """按所选提供方解析 HTTP 或 HTTPS 地址，确保根地址和密钥成对使用。"""
         if self.ai_provider == "openai":
             model, url, key = self.ai_openai_model, self.ai_openai_base_url, self.ai_openai_api_key
             # 只有两项新配置均未填写时才沿用旧配置，避免新地址收到旧网关密钥。
@@ -68,7 +69,13 @@ class AISettings(BaseSettings):
                 url, key = self.vision_base_url, self.vision_api_key
         else:
             model, url, key = self.ai_deepseek_model, self.ai_deepseek_base_url, self.ai_deepseek_api_key
-        return ModelSettings(provider=self.ai_provider, model=model, base_url=url, api_key=key, timeout_seconds=self.ai_timeout_seconds)
+        return ModelSettings(
+            provider=self.ai_provider,
+            model=model,
+            base_url=url,
+            api_key=key,
+            timeout_seconds=self.ai_timeout_seconds,
+        )
 
 
 class CadToolSettings(BaseSettings):

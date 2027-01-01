@@ -41,6 +41,7 @@ const editing = ref(false)
 const batch = ref(false)
 const batchGroup = ref<string>()
 const draft = ref<RoomResult>()
+const reviewSource = ref<string>()
 const previousRange = ref<Bounds>()
 const batchPanel = ref<InstanceType<typeof RoomBatchPanel>>()
 const activeId = ref<string>()
@@ -155,10 +156,11 @@ function startBatch() {
   batch.value = true
 }
 
-/** 批量候选始终作为新房间，保留原选区以便返回继续复核。 */
-function review(value: RoomResult) {
+/** 批量候选始终作为新房间，仅转交待高亮的实例编号，不套用试算结果。 */
+function review(value: RoomResult, source?: string) {
   previousRange.value = props.selection
   draft.value = value
+  reviewSource.value = source
   open()
 }
 
@@ -169,6 +171,7 @@ function leaveEditor() {
     if (activeId.value) batchPanel.value?.rescan()
   }
   draft.value = undefined
+  reviewSource.value = undefined
   editing.value = false
 }
 
@@ -229,7 +232,8 @@ onBeforeUnmount(() => controller.abort())
     :groups="catalog.groups" :suspended="editing || picking" :disabled="busy || !editable"
     @close="batch = false" @select="emit('select')" @fit="emit('fit', $event)" @review="review" @basis="emit('basis', $event)" />
   <CadRoomEditor v-if="editing" ref="editor" v-bind="props" :writable="editable && !busy" :groups="catalog.groups"
-    :room-id="activeId" :initial-result="draft" :initial-group="batch ? batchGroup : matching.length === 1 ? matching[0]?.id : undefined"
+    :room-id="activeId" :initial-result="draft" :initial-source="reviewSource"
+    :initial-group="batch ? batchGroup : matching.length === 1 ? matching[0]?.id : undefined"
     @close="leaveEditor" @select="emit('select')" @point="emit('point')" @fit="emit('fit', $event)" @restore="emit('restore', $event)"
     @basis="emit('basis', $event)" @saved="saved" />
   <section v-else-if="!picking && !batch" class="manager" :class="{ compact }" aria-label="房间管理">

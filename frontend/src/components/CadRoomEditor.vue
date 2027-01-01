@@ -1,16 +1,19 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { errorMessage } from '../api'
 import { roomApi, type BoundaryIssue, type Calibration, type RoomResult, type RoomScope, type RoomShape, type RoomDetail, type DrawingGroup } from '../api/room'
 import type { Bounds, Point } from '../types/cad'
+import { issueLabels, notices } from '../utils/roomMessages'
 import RoomOverlay from './RoomOverlay.vue'
 import RoomWallPicker from './RoomWallPicker.vue'
+import RoomVisionReview from './RoomVisionReview.vue'
 
 const props = defineProps<{
   roomId?: string
   groups: DrawingGroup[]
   initialGroup?: string
   initialResult?: RoomResult
+  initialSource?: string
   projectId: string
   fileId: string
   sha256: string
@@ -71,22 +74,6 @@ const exclusions = computed(() => inspected.value?.scope.excluded_sources ?? [])
 const sourceWalls = computed(() => [...(inspected.value?.walls ?? []), ...(inspected.value?.excluded_walls ?? [])])
 const wallSources = computed(() => new Set(inspected.value?.walls.map(wall => wall.source)))
 const selectedWalls = computed(() => sourceWalls.value.filter(wall => wall.source === selectedSource.value))
-const issueLabels: Record<BoundaryIssue['code'], string> = {
-  INNER_RING: '内部闭环，请核实是否为墙体或柱子',
-  PARTITION: '内部墙段未闭合，请核对房间分隔',
-  LABELS: '存在多个房名，请缩小范围',
-  GAP: '疑似墙线缺口，请核对门窗或描边',
-  ENDPOINT: '悬空端点，请核对相邻墙线',
-  SWING: '按门扇推断门洞，请核对宽度',
-  GLAZING: '按同块连续窗框线补全，请核对窗宽',
-  SEAM: '已连接共线微缝，请核对两端墙线',
-  COLUMN: '按相接柱边闭合，请核对柱位及净面积',
-  FRAME: '按同一图块的边框与开启弧补全，请核对洞口',
-  REVEAL: '按对侧洞口和两条侧壁补全，请核对内侧边界和洞宽',
-  JUNCTION: '已对齐微小接缝，请核对墙角',
-  CONFLICT: '门窗证据不匹配，请手动核对',
-}
-
 /** 定位仅调整视野，极短的接缝保留周边墙线作为参照。 */
 function locate(issue: BoundaryIssue) {
   selectedSource.value = undefined
@@ -178,24 +165,6 @@ watch(() => [props.selection, props.unit, props.calibration], () => {
   focus.value = undefined
   error.value = ''
 })
-
-const notices: Record<string, string> = {
-  BOUNDARY_CONFLICT: '选区内有内部闭环或未闭合的隔墙，请定位核对后手动描边。',
-  POINT_ON_WALL: '点击位置在墙线或门窗洞口上，请向房间内部移动后再点选。',
-  POINT_TOO_SMALL: '该区域过窄或过小，可能是墙带或构件。请换个位置点选，或框选核对。',
-  POINT_TOO_LARGE: '该轮廓可能是整层外框。请框选单个房间核对。',
-  POINT_CONFLICT: '区域内有隔墙、内环或多个房名，无法确定单个房间。请框选核对。',
-  POINT_NO_WALLS: '附近没有识别到可用的直墙。请检查墙体图层，或框选后手动描边。',
-  POINT_SEARCH_LIMIT: '已向四周搜索 24 米，未找到可靠的闭合边界。请框选房间后检查墙线或手动描边。',
-  OPEN_BOUNDARY: '未识别到包围选区中心的闭合房间。请调整选区，或手动描边。',
-  UNKNOWN_UNIT: '单位待确认。请在底部选择源图单位，或点选直线标定后重新识别。',
-  NO_NAME: '没有识别到房名，请补充。',
-  MULTIPLE_NAMES: '有多处房名候选，请核对名称。',
-  COMPLEX_BOUNDARY: '轮廓超过 128 个顶点，请缩小选区或手动描边。',
-  WALL_GAP_CLOSED: '选区内已连接不超过 1 mm 的共线墙缝，请核对边界。',
-  CURVED_WALL: '选区包含曲墙，自动识别仅使用直墙。',
-  OPENING_LIMIT: '洞口数量超过上限，请缩小选区。',
-}
 
 /** 仅用于拖动时的草稿估算，最终面积由服务端校验轮廓后计算。 */
 const area = computed(() => {
@@ -398,6 +367,11 @@ onMounted(() => {
   if (props.initialResult && !props.roomId) {
     apply(props.initialResult)
     emit('restore', props.initialResult)
+    // 恢复原始选区后再定位。只高亮重算仍存在的实例，设计师确认之前不排除。
+    const source = props.initialSource
+    if (source) void nextTick(() => {
+      if (editable.value && inspected.value?.review_targets?.some(target => target.source === source)) inspectSource(source)
+    })
   } else load()
 })
 onBeforeUnmount(() => abort.abort())
@@ -443,6 +417,10 @@ onBeforeUnmount(() => abort.abort())
           <span>{{ issueLabels[issue.code] }}<template v-if="issue.label"> · {{ issue.label }}</template><template v-if="issue.width_mm != null"> · {{ +issue.width_mm.toPrecision(5) }} mm</template></span>
           <button :disabled="busy" @click="locate(issue)">定位</button>
           <small v-if="issue.sources.length">图元 {{ issue.sources.join('、') }}</small>
+          <RoomVisionReview v-if="editable && issue.code === 'INNER_RING' && issue.sources.length === 1
+            && inspected.review_targets?.some(t => t.source === issue.sources[0])"
+            :project-id="projectId" :file-id="fileId" :source="issue.sources[0]" :scope="inspected.scope"
+            :group="targetGroup" :draft="shape" :disabled="busy || (groups.length > 0 && !targetGroup)" @inspect="inspectSource" />
           <div v-if="editable && (issue.code === 'INNER_RING' || issue.code === 'PARTITION')" class="source-actions">
             <button v-for="key in issue.sources.filter(source => wallSources.has(source))" :key="key"
               :disabled="busy" @click="inspectSource(key)">核对并排除 {{ key }}</button>

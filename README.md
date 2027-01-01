@@ -131,10 +131,14 @@ uv run --locked python -m scripts.install_libredwg
 - 查看「图名待核对」及下拉列表中的重名、缺图名、归属待核提示。不同位置的同名平面会保留各自编号。点「定位原文」核对原图，点「查看范围」回到对应平面。
 - 同名合理可分别点「确认图名」。标注有误时输入修正名称后确认。归属不明时可暂留空，继续核查房间。对已确认名称可再次修正或「撤回确认」。这些操作只更新当前主图版本下的项目记录，不会修改 DWG、已有房间或楼层分组。
 - 在「待复核」中按位置检查内部闭环、断口和重叠等线索。图名重复、边界无法闭合都只能说明需要核查，不能直接判定设计出错。按需要逐间校正。
+- 同一平面内重复指向同一异常的定位点会合并显示，待复核数量和图上编号按区域计算。看到「同一区域」时，可在下拉框切换原始坐标，逐点定位、查看内环或校正。保存只作用于当前校正的房间。详见[相邻疑点合并验证](docs/room-reference-validation.md#相邻疑点合并)。
+- 看到「疑似井道」「柱体与房间轮廓重叠」或「疑似不规则墙带」时，点「校正」核对原图。小于 1 m² 的带房名小间，以及具备净宽和门洞证据的小间也会保留在待复核中。确认是独立房间时，可框选或手动描边。详见[实图对照](docs/room-reference-validation.md#非房间与小空间筛查)。
 
 #### 人工排除误分层图元
 
 点选或框选后，如果家具画在墙层上导致「内部闭环」或「内部墙段未闭合」，可只在当前房间排除该图元。
+
+对单个图元形成的内环，点「视觉复核」可查看模型依据。若模型判断为茶几或其他家具且未发现结构连接线索，系统会在内存副本中试排除这一个实例，列出前后角点、净面积、门窗宽度和剩余疑点。原识别没有净面积时无法计算面积差。试算闭合仍需核对物件用途。批量清单点「进入单间核对」或单间点「高亮并核对试算图元」，只会高亮目标。确认前不会改变排除清单。
 
 1. 点复核区的「核对并排除」和对应编号，例如小包厢的 `4E46`。也可点「图上选取」，再点一条蓝色墙线。
 2. 核实红色高亮的全部墙段。多段线会按整个图元实例处理，若还包含真实墙边或柱子，请返回全区改用手动描边。
@@ -163,7 +167,7 @@ uv run --locked python -m scripts.install_libredwg
 
 管理员在「管理后台 → 字体库」管理系统字体。管理员停用的文件无法通过个人或项目库中的相同内容重新启用。上传前需确认使用授权，支持 SHX、TTF、TTC、OTF，每个文件单独校验，最大 32 MiB。个人和项目各自默认 256 MiB，停用项仍占容量。所有上传字体保存在 `CAD_FONT_UPLOAD_DIR`，默认使用 `data/fonts/uploads`，相同内容只保留一份。
 
-服务端启动时从 `.env` 的 `CAD_FONT_DIR` 顶层登记新文件，默认使用 `data/fonts/system`。只在此目录部署可信且有权使用的字体，保留原文件名。目录登记默认启用，授权状态待管理员确认。停用状态跨重启保留，已登记文件发生内容变化时不会自动信任新摘要。字体文件不随代码仓库分发。
+服务端启动时从 `.env` 的 `CAD_FONT_DIR` 顶层登记新文件，默认使用 `data/fonts/system`。只在此目录部署可信且有权使用的字体，保留原文件名。目录登记默认启用，授权状态待管理员确认。如果原上传副本缺失，将内容相同的原件放入预置目录并重启后端，可恢复文件关联，已有授权和启停状态保留。停用状态跨重启保留，已登记文件发生内容变化时不会自动信任新摘要。字体文件不随代码仓库分发。
 
 两个字体目录必须分开，并与数据库一起备份。迁移目录时，按来源分别移动文件并保留磁盘文件名，更新配置后重启后端。`s_cad_fonts` 只保存来源和文件定位键，目录变化无需修改数据库记录。
 
@@ -197,6 +201,7 @@ uv run --locked python -m scripts.install_libredwg
 | `PUT /projects/{id}/files/{file_id}/rooms/plan-review` | 提交同一摘要和标定、分区 `key`、`expected_version`、`title`，首次版本为 0，传 `null` 撤回图名确认 |
 | `POST /projects/{id}/files/{file_id}/rooms/recognize-batch` | 按 `sha256`、`unit`、可选 `calibration` 和目标 `group_id` 批量预览，省略 `selection` 时扫描整图，无分组时省略 `group_id` |
 | `POST /projects/{id}/files/{file_id}/rooms/recognize-point` | 提交 `sha256`、源图坐标 `point: [x, y]`、`unit` 和可选 `calibration`，返回候选、搜索范围及提示，不保存 |
+| `POST /projects/{id}/files/{file_id}/rooms/review-vision` | 提交原识别依据 `scope`、内环实例 `source`、已有分组的 `group_id` 与 `group_version`，可用 `refresh: true` 刷新。返回复核状态、建议、缓存来源及可选的家具排除试算 `trial`，不写房间 |
 | `POST /projects/{id}/files/{file_id}/rooms/recognize` | 按主图摘要、选区、单位和标定依据分析候选房间 |
 | `POST /projects/{id}/files/{file_id}/rooms` | 新增房间，初始 `expected_version` 为 0 |
 | `GET / PUT / DELETE /projects/{id}/files/{file_id}/rooms/{room_id}` | 单间读取、校正或删除，写入校验版本 |
@@ -305,6 +310,10 @@ uv run python -X utf8 -m scripts.verify_room_accuracy
 
 普通预览和房间识别无需模型凭据。批量清单出现“定位内环”时，可直接查看图元和尺寸。此操作只改变视野。
 
+升级后执行 `uv sync --locked` 安装裁图依赖并重启后端。正式复核默认允许按需调用，设置 `AI_ROOM_VISION_ENABLED=false` 可关闭。启用时需要配置支持图像输入的模型网关。未完成项目的编辑者在单间疑点或批量清单点击「视觉复核」后，系统自动重绘并发送一张匿名局部线稿。建议可在当前进程复用一小时，点击「刷新视觉建议」可重新请求。模型不可用时仍可人工核对，系统不会自动排除图元。
+
+OpenAI 和 DeepSeek 均可直接填写 HTTP 或 HTTPS 根地址。普通模型调用、房间视觉复核和命令行验证使用相同规则，无需额外开关。HTTP 会明文传输密钥和请求内容，跨不可信网络建议使用 HTTPS。
+
 [模型工厂](docs/architecture.md#模型创建与复用)使用项目根目录 [.env.example](.env.example) 中的配置项。将选用提供方的接口根地址和密钥填入本机 `.env` 或通过环境变量注入。两套配置可同时保留，通过 `AI_PROVIDER` 切换，新建模型时生效。
 
 | AI_PROVIDER | 模型配置 | 地址配置 | 密钥配置 |
@@ -316,12 +325,12 @@ uv run python -X utf8 -m scripts.verify_room_accuracy
 
 ```powershell
 # 默认离线，只生成三张合成对照图
-uv run --no-sync --with pillow python -m scripts.verify_room_vision --output-dir .\tmp\vision-controls
+uv run --locked python -m scripts.verify_room_vision --output-dir .\tmp\vision-controls
 # 使用所选提供方联网，输出仅写入指定目录
-uv run --no-sync --with pillow python -m scripts.verify_room_vision --output-dir .\tmp\vision-live --live
+uv run --locked python -m scripts.verify_room_vision --output-dir .\tmp\vision-live --live
 ```
 
-默认要求 HTTPS，使用已确认的明文网关时需额外添加 `--allow-http`。详见[各提供方复测记录](docs/room-vision-validation.md#双提供方模型工厂复测)。
+命令行仅在指定 `--live` 时联网。详见[各提供方复测记录](docs/room-vision-validation.md#双提供方模型工厂复测)。
 
 ### 浏览器回归测试
 

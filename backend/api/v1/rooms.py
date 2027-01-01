@@ -2,7 +2,7 @@ from typing import Annotated
 
 from agile.utils import LogHelper
 from agile.web import R
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import UUID7
 
 from backend.adapters.cad.reader import DwgReader
@@ -12,9 +12,11 @@ from backend.domain.room import RoomPoint, RoomResult, RoomScope
 from backend.domain.room_batch import BatchRequest, BatchResult
 from backend.domain.room_plans import PlanRegion, PlanRequest, PlanResult
 from backend.schemas.room import GroupEdit, GroupInput, GroupView, PlanReviewInput, RoomCatalog, RoomChange, RoomConfirm, RoomDetail
+from backend.schemas.room_vision import VisionRequest, VisionReview
 from backend.services.cad_service import CadService
 from backend.services.preview_cache import PreviewCache
 from backend.services.room_service import RoomService
+from backend.services.room_vision import VisionReviews
 
 router = APIRouter(prefix="/projects/{project_id}/files/{file_id}", tags=["rooms"])
 logger = LogHelper.get_logger(title="[ROOMS]")
@@ -28,6 +30,23 @@ def room_service(
 
 
 Rooms = Annotated[RoomService, Depends(room_service)]
+
+
+async def vision_reviews(request: Request) -> VisionReviews:
+    """在同一事件循环中按需初始化，避免首批并发请求创建多个缓存实例。"""
+    if not hasattr(request.app.state, "vision_reviews"):
+        request.app.state.vision_reviews = VisionReviews()
+    return request.app.state.vision_reviews
+
+
+@router.post("/rooms/review-vision")
+async def review_vision(
+    project_id: UUID7, file_id: UUID7, request: VisionRequest, rooms: Rooms, reviews: Annotated[VisionReviews, Depends(vision_reviews)]
+) -> R[VisionReview]:
+    """按需复核一个内环，失败时返回可继续人工处理的状态。"""
+    result = await rooms.review_vision(project_id, file_id, request, reviews)
+    logger.info("房间视觉复核 project_id=%s file_id=%s status=%s cache=%s", project_id, file_id, result.status, result.cache)
+    return R[VisionReview].success(data=result)
 
 
 @router.get("/rooms")

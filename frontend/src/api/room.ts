@@ -34,7 +34,9 @@ export interface RoomShape {
 
 /** 只读复核项，坐标与实例路径均来自当前主图。 */
 export interface BoundaryIssue {
-  code: 'GAP' | 'ENDPOINT' | 'INNER_RING' | 'PARTITION' | 'LABELS' | 'SWING' | 'JUNCTION' | 'CONFLICT' | 'COLUMN' | 'FRAME' | 'REVEAL' | 'GLAZING' | 'SEAM'
+  /** 原图定位和试算复用的复核原因。 */
+  code: 'COLUMN_OVERLAP' | 'SHAFT' | 'WALL_BAND' | 'SMALL_SPACE'
+    | 'GAP' | 'ENDPOINT' | 'INNER_RING' | 'PARTITION' | 'LABELS' | 'SWING' | 'JUNCTION' | 'CONFLICT' | 'COLUMN' | 'FRAME' | 'REVEAL' | 'GLAZING' | 'SEAM'
   bounds: Bounds
   sources: string[]
   label?: string | null
@@ -54,6 +56,41 @@ export interface ReviewTarget {
   code: 'INNER_RING'
   bounds: Bounds
   size_mm: [number, number]
+}
+
+/** 单间和批量按原始输入重新校验，不上传画布或客户端指定的裁剪范围。 */
+export type ReviewScope = RoomScope | (Pick<RoomScope, 'sha256' | 'unit' | 'calibration' | 'excluded_sources'> & { point: Point })
+
+/** 只读几何对照。识别冲突时仍能参考外轮廓，但没有可用的净面积。 */
+export interface TrialProfile {
+  corners: number
+  area_mm2: number | null
+  doors_mm: number[]
+  windows_mm: number[]
+}
+
+/** 每个点位与框选范围独立计算，不写入已保存房间。 */
+export interface ExclusionTrial {
+  status: 'candidate' | 'structure' | 'limit' | 'conflict' | 'changed' | 'unavailable'
+  before: TrialProfile | null
+  after: TrialProfile | null
+  boundary_changed: boolean | null
+  openings_changed: boolean | null
+  blocking_source: string | null
+  issues: BoundaryIssue[]
+  notices: string[]
+}
+
+/** 模型只提供线索，不返回修改草稿或排除图元的指令。 */
+export interface VisionReview {
+  trial: ExclusionTrial | null
+  status: 'ready' | 'unknown' | 'disabled' | 'unavailable' | 'crop_failed' | 'busy'
+  cache: 'hit' | 'merged' | 'miss' | 'refresh' | null
+  finding: {
+    category: 'coffee_table' | 'other_furniture' | 'column' | 'wall' | 'shaft' | 'room' | 'other' | 'unknown'
+    evidence: string
+    uncertainty: string
+  } | null
 }
 
 /** 服务器计算的几何与来源，不能用校正表单覆盖。 */
@@ -163,6 +200,8 @@ export interface BatchItem {
 export interface BatchResult {
   selection: Bounds
   items: BatchItem[]
+  /** 每组引用本轮 items 的零基下标，旧版响应按单点展示。 */
+  review_groups?: number[][]
   review_targets?: Record<string, ReviewTarget>
   existing_count: number
   truncated: boolean
@@ -185,6 +224,14 @@ export function roomApi(projectId: string, fileId: string, signal: AbortSignal) 
     /** 重新分析只生成新候选。 */
     async recognize(scope: RoomScope) {
       return (await api.post<RoomResult>(rooms + '/recognize', scope, { signal })).data
+    },
+    /** 点选恢复原始定位点，框选保留选区和已排除实例，独立等待模型返回。 */
+    async reviewVision(input: ReviewScope, source: string, group: DrawingGroup | undefined, refresh: boolean) {
+      const { sha256, unit, calibration, excluded_sources } = input
+      const scope = 'seed' in input && input.seed ? { sha256, unit, calibration, excluded_sources, point: input.seed } : input
+      return (await api.post<VisionReview>(rooms + '/review-vision', {
+        scope, source, group_id: group?.id, group_version: group?.version, refresh,
+      }, { signal, timeout: 210000 })).data
     },
     /** 整图分区独立于所选楼层与方案，切换标定时取消旧请求。 */
     async detectPlans(request: Pick<RoomScope, 'sha256' | 'unit' | 'calibration'>, signalOverride: AbortSignal) {

@@ -14,6 +14,7 @@ from backend.domain.room import Point, RoomScope, Wall
 from backend.domain.room_columns import Column
 from backend.domain.room_plans import MAX_SEGMENTS, PlanEvidence, PlanTitle
 from backend.domain.room_recognition import MAX_WALLS, Evidence, RoomError, Symbol
+from backend.domain.room_screening import SHAFT_NAMES, ShaftOutline
 from backend.schemas.cad import CadPreview, SvgEntity
 
 WALL = re.compile(r"WALL|墙|隔断|(?:^|[-_ .])(?:PARTITION|PARTN)(?:$|[-_ .])", re.IGNORECASE)
@@ -24,6 +25,7 @@ LABEL = re.compile(r"ROOM|NOTE|房名|房间|名称|空间|文字", re.IGNORECAS
 MEASURE = re.compile(r"^[\d\s.,/×x+°±㎡²-]+$|轴号|标高|详见|平面图|天花图|剖面图")
 PLAN_TITLE = re.compile(r"平面(?:布置|布局|方案)?图|平面布置|FLOOR[ -]?PLAN", re.IGNORECASE)
 COLUMN = re.compile(r"(?:^|[-_ .])(?:COLUMN|COL)(?:$|[-_ .])|结构柱|混凝土柱|^柱$", re.IGNORECASE)
+SHAFT_LAYER = re.compile(r"(?:^|[-_ .])(?:SHAFT|烟道|管井|井道|风井|电梯井)(?:$|[-_ .])", re.IGNORECASE)
 LIMIT = MAX_WALLS
 ROOM_NAME = re.compile(r"厅|室|房|间|区|厨房|卫生间|卧|阳台|走廊|书房|包厢")
 
@@ -56,15 +58,23 @@ class RoomLabel:
     source: str
 
 
-def classify(entity: SvgEntity, layers: tuple[str, ...] = ()) -> WallPath | Column | RoomLabel | Symbol | Literal["curve"] | None:
+def classify(entity: SvgEntity, layers: tuple[str, ...] = ()) -> WallPath | Column | RoomLabel | ShaftOutline | Symbol | Literal["curve"] | None:
     """只收录与房间相关的可见实体，避免把门窗符号或曲线控制点当作墙线。"""
     layer = entity.layer
     if entity.text:
         text = entity.text.strip()
-        if text and len(text) <= 40 and not MEASURE.search(text) and (LABEL.search(layer) or ROOM_NAME.search(text)):
+        if text and len(text) <= 40 and not MEASURE.search(text) and (LABEL.search(layer) or ROOM_NAME.search(text) or text in SHAFT_NAMES):
             return RoomLabel(text, entity.bounds.min, entity.id)
         return None
     if IGNORE.search(layer):
+        return None
+    # 只保留闭合的直线轮廓，避免用散线、填充或跨区包围盒推断整间用途。
+    if SHAFT_LAYER.search(layer) and entity.kind in {"LWPOLYLINE", "POLYLINE"} and not WALL.search(layer):
+        path = entity.path
+        if path.startswith("M") and len(path) < 4096 and not any(c in path[1:] for c in "MCQ"):
+            vertices = path[1:].replace("L", " ").split()
+            if len(vertices) >= 4 and vertices[0] == vertices[-1] and all(a < b for a, b in zip(entity.bounds.min, entity.bounds.max)):
+                return ShaftOutline(entity.id, entity.bounds)
         return None
     # 零层的块内轮廓可继承明确的门窗语义，普通块不能据父级墙层将装饰线提升为墙。
     if layer == "0":
@@ -181,6 +191,10 @@ class RoomIndex:
             elif isinstance(record, Column):
                 evidence.columns.append(record)
                 if len(evidence.columns) * 4 > LIMIT:
+                    raise RoomError("ROOM_TOO_DENSE")
+            elif isinstance(record, ShaftOutline):
+                evidence.shafts.append(record)
+                if len(evidence.shafts) > LIMIT:
                     raise RoomError("ROOM_TOO_DENSE")
             elif isinstance(record, Symbol):
                 evidence.symbols.append(replace(record, bounds=record.bounds.model_copy()))

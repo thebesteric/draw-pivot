@@ -9,6 +9,7 @@ from backend.domain.cad import Bounds
 from backend.domain.room import BoundaryIssue, RoomPoint, RoomResult, RoomShape, Wall
 from backend.domain.room_batch import BatchRequest, Probe, scan_rooms
 from backend.domain.room_evidence import review_targets
+from backend.domain.room_plans import PlanEvidence
 from backend.domain.room_recognition import Evidence, analyze
 from backend.domain.room_search import search_room
 from backend.domain.room_walls import WallTolerance
@@ -54,10 +55,16 @@ def test_multiple_seeds_reference_one_instance(monkeypatch):
     value = Evidence(walls=ring(WINDOW, "outer") + ring(TARGET, "A/2") + ring(other, "B/2"))
     probes = [Probe((2800, 2000), box(0, 0, 6000, 4000)), Probe((3200, 2000), box(1, 1, 5999, 3999))]
     monkeypatch.setattr("backend.domain.room_batch.discover", lambda *_: iter(probes))
-    batch = scan_rooms(REQUEST, WINDOW, lambda _: value, None, [])
+    plans = PlanEvidence(walls=[(w.start, w.end) for w in value.walls])
+    batch = scan_rooms(REQUEST, WINDOW, lambda _: value, None, [], plan_evidence=lambda: plans)
+    assert batch.review_groups == [[0, 1]]
     assert [item.seed for item in batch.items] == [probe.seed for probe in probes]
     assert set(batch.review_targets) == {"A/2", "B/2"}
     assert all(set(item.review_sources) == {"A/2", "B/2"} for item in batch.items)
+    saved = RoomShape(boundary=[(0, 0), (3000, 0), (3000, 4000), (0, 4000)])
+    partial = scan_rooms(REQUEST, WINDOW, lambda _: value, None, [saved], plan_evidence=lambda: plans)
+    assert partial.existing_count == 1 and [item.seed for item in partial.items] == [probes[1].seed]
+    assert not partial.review_groups
 
 
 @pytest.mark.parametrize("reason", ["open", "branch", "column", "multiple", "partition", "partial", "unknown_unit"])

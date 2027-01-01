@@ -166,10 +166,7 @@ async def check_font_library(tmp_path, monkeypatch):
                 assert not (await client.get(url)).json()["data"][-1]["is_enabled"]
                 # 两个普通账号共享物理文件，但不能读写彼此的归属记录。
                 async with sessions() as db:
-                    users = [
-                        User(username=name, password_hash="unused", is_active=True, is_admin=False)
-                        for name in ("one", "two")
-                    ]
+                    users = [User(username=name, password_hash="unused", is_active=True, is_admin=False) for name in ("one", "two")]
                     db.add_all(users)
                     await db.commit()
                     first, second = map(Profile.model_validate, users)
@@ -233,41 +230,104 @@ async def check_font_library(tmp_path, monkeypatch):
                 # 验证多选批量确认授权（含“同时启用”开关）、批量启停、单项容错及批量移除。
                 profile = admin
                 local_id = local.rsplit("/", 1)[-1]
-                assert (await client.post(url + "/batch", json={
-                    "font_ids": [local_id], "action": "confirm_license", "license_confirmed": False, "also_enable": False
-                })).status_code == 422
-                assert (await client.post(url + "/batch", json={
-                    "font_ids": [local_id], "action": "delete"
-                })).status_code == 403
+                assert (
+                    await client.post(
+                        url + "/batch", json={"font_ids": [local_id], "action": "confirm_license", "license_confirmed": False, "also_enable": False}
+                    )
+                ).status_code == 422
+                assert (await client.post(url + "/batch", json={"font_ids": [local_id], "action": "delete"})).status_code == 403
                 missing_id = str(uuid7())
-                confirm_only = (await client.post(url + "/batch", json={
-                    "font_ids": [local_id, missing_id],
-                    "action": "confirm_license",
-                    "license_confirmed": True,
-                    "also_enable": False,
-                })).json()["data"]
+                confirm_only = (
+                    await client.post(
+                        url + "/batch",
+                        json={
+                            "font_ids": [local_id, missing_id],
+                            "action": "confirm_license",
+                            "license_confirmed": True,
+                            "also_enable": False,
+                        },
+                    )
+                ).json()["data"]
                 assert len(confirm_only["succeeded"]) == 1
                 assert confirm_only["succeeded"][0]["license_confirmed"] is True
                 assert confirm_only["succeeded"][0]["is_enabled"] is False
                 assert len(confirm_only["failed"]) == 1 and confirm_only["failed"][0]["code"] == "FONT_NOT_FOUND"
 
-                confirm_enable = (await client.post(url + "/batch", json={
-                    "font_ids": [local_id, item["id"]],
-                    "action": "confirm_license",
-                    "license_confirmed": True,
-                    "also_enable": True,
-                })).json()["data"]
+                confirm_enable = (
+                    await client.post(
+                        url + "/batch",
+                        json={
+                            "font_ids": [local_id, item["id"]],
+                            "action": "confirm_license",
+                            "license_confirmed": True,
+                            "also_enable": True,
+                        },
+                    )
+                ).json()["data"]
                 assert len(confirm_enable["succeeded"]) == 2
                 assert all(x["license_confirmed"] and x["is_enabled"] for x in confirm_enable["succeeded"])
 
                 profile = first
                 extra = (await client.post(mine, files=custom, data=confirmed)).json()["data"]
-                removed_batch = (await client.post(mine + "/batch", json={
-                    "font_ids": [extra["id"], missing_id],
-                    "action": "delete",
-                })).json()["data"]
+                removed_batch = (
+                    await client.post(
+                        mine + "/batch",
+                        json={
+                            "font_ids": [extra["id"], missing_id],
+                            "action": "delete",
+                        },
+                    )
+                ).json()["data"]
                 assert removed_batch["deleted_ids"] == [extra["id"]]
                 assert len(removed_batch["failed"]) == 1
+
+                profile = admin
+                await check_missing_uploads(sessions, settings, client, url, item, content)
             await conn.rollback()
     finally:
         await engine.dispose()
+
+
+async def check_missing_uploads(sessions, settings, client, url, item, content):
+    """覆盖首次登记、已绑定上传副本丢失、同名异内容、重复启动和批量授权。"""
+    store = FontStore(settings)
+    original = store.local / "MINI.SHX"
+    original.write_bytes(content)
+    alternate = content.replace(b"Mini", b"Next")
+    extra = store.save(uuid7(), "alias.shx", BytesIO(alternate))
+    async with sessions() as db:
+        # 模拟以前上传过、尚未登记到系统库的文件。
+        db.add(extra)
+        await db.commit()
+        await initialize_fonts(db, settings)
+        scope, existing = next(pair for pair in await FontRepository(db).entries() if pair[0].font_name == "mini.shx")
+        assert existing.source == "upload" and str(scope.id) == item["id"]
+        assert store.path(existing).read_bytes() == content
+
+    assert (await client.put(url + "/" + item["id"], json={"is_enabled": False})).is_success
+    store.path(existing).unlink()
+    store.path(extra).unlink()
+    original.write_bytes(content.replace(b"Mini", b"Diff"))
+    (store.local / "NEW.SHX").write_bytes(alternate)
+    async with sessions() as db:
+        await initialize_fonts(db, settings)
+        rows = {scope.font_name: (scope, font) for scope, font in await FontRepository(db).entries()}
+        assert rows["mini.shx"][1].source == "upload"
+        new_scope, recovered = rows["new.shx"]
+        assert recovered.id == extra.id and store.path(recovered) == store.local / "NEW.SHX"
+        assert not new_scope.license_confirmed
+
+    original.write_bytes(content)
+    async with sessions() as db:
+        await initialize_fonts(db, settings)
+        await initialize_fonts(db, settings)
+        rows = {scope.font_name: (scope, font) for scope, font in await FontRepository(db).entries()}
+        scope, recovered = rows["mini.shx"]
+        assert str(scope.id) == item["id"] and recovered.id == existing.id and store.path(recovered) == original
+        assert scope.license_confirmed and not scope.is_enabled and not recovered.is_enabled
+        assert rows["new.shx"][0].id == new_scope.id
+
+    request = {"font_ids": [item["id"], str(new_scope.id)], "action": "confirm_license", "license_confirmed": True, "also_enable": True}
+    result = (await client.post(url + "/batch", json=request)).json()["data"]
+    assert not result["failed"] and len(result["succeeded"]) == 2
+    assert all(row["license_confirmed"] and row["is_enabled"] for row in result["succeeded"])

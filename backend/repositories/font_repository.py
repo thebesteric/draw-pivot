@@ -55,6 +55,10 @@ class FontRepository:
         """跨目录仅按内容摘要复用，绝不依赖上传文件名。"""
         return await self.db.scalar(select(CadFont).where(CadFont.sha256 == digest).with_for_update())
 
+    async def storage_key_used(self, key: str) -> bool:
+        """定位键跨目录唯一，修复前避免占用其他物理文件的键。"""
+        return await self.db.scalar(select(CadFont.id).where(CadFont.storage_key == key)) is not None
+
     async def attach(self, font: CadFont, name: str, user_id: UUID | None, confirmed: bool, project_id: UUID | None = None) -> CadFontScope:
         """登记新归属；文件与关系的写入由调用方的同一事务保证。"""
         scope = CadFontScope(

@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 ERRORS = {
     "AI_OUTPUT": "模型返回的结构化数据无效。",
-    "AI_ENDPOINT": "请使用 HTTPS，已确认的 HTTP 网关需显式加 --allow-http。",
+    "AI_ENDPOINT": "模型客户端不支持自动重定向，请直接配置目标网关地址。",
     "AI_REQUEST": "网关调用失败，请检查网络、授权和接口支持。",
     "AI_MODEL": "网关返回的模型与指定模型不一致，本次结果无效。",
     "VISION_OUTPUT": "模型未返回有效的结构化判断，本次结果无效。",
@@ -64,7 +64,6 @@ def main() -> int:
     parser.add_argument("--rotated", action="store_true", help="仅运行 90° 和 180° 两组方向复测")
     parser.add_argument("--live", action="store_true", help="将本次生成的匿名测试图逐张发给指定网关")
     parser.add_argument("--codex-config", type=Path, help="显式指定模型配置，省略时使用 AI_PROVIDER 及对应模型配置")
-    parser.add_argument("--allow-http", action="store_true", help="允许已确认的明文 HTTP 网关")
     args = parser.parse_args()
     try:
         cases = (reference_cases(args.dwg) if args.dwg else []) + controls()
@@ -82,7 +81,7 @@ def main() -> int:
 
         settings = load_settings(args.codex_config)
         # 只发本次内存中生成的图片，不读取输出目录中的既有文件。
-        with open_structured_model(VisionFinding, settings, allow_http=args.allow_http) as model:
+        with open_structured_model(VisionFinding, settings) as model:
             rows = evaluate(cases, RoomVisionReviewer(model))
         report = {"provider": settings.provider, "model": settings.model, "results": rows}
         (args.output_dir / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

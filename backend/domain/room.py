@@ -12,6 +12,7 @@ Unit = Literal["mm", "cm", "m", "km", "in", "ft", "yd", "custom"]
 UNITS_MM = {"mm": 1, "cm": 10, "m": 1000, "km": 1000000, "in": 25.4, "ft": 304.8, "yd": 914.4}
 
 
+MAX_EXCLUSIONS = 32
 WallSource = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^\S+$", description="原图墙线图元的完整实例路径")]
 
 
@@ -40,7 +41,9 @@ class DrawingBasis(BaseModel):
 class RoomBasis(DrawingBasis):
     """只有独立房间可以指定手动排除清单。"""
 
-    excluded_sources: list[WallSource] = Field(default_factory=list, max_length=32, description="本房间手动排除的墙线图元实例路径，默认不排除")
+    excluded_sources: list[WallSource] = Field(
+        default_factory=list, max_length=MAX_EXCLUSIONS, description="本房间手动排除的墙线图元实例路径，默认不排除"
+    )
 
     @model_validator(mode="after")
     def validate_sources(self):
@@ -101,7 +104,23 @@ class BoundaryIssue(BaseModel):
     """在原图坐标中定位需要核对的局部证据，不作为可保存的房间边界。"""
 
     code: Literal[
-        "GAP", "ENDPOINT", "INNER_RING", "PARTITION", "LABELS", "SWING", "JUNCTION", "CONFLICT", "COLUMN", "FRAME", "REVEAL", "GLAZING", "SEAM"
+        "GAP",
+        "ENDPOINT",
+        "INNER_RING",
+        "PARTITION",
+        "LABELS",
+        "SWING",
+        "JUNCTION",
+        "CONFLICT",
+        "COLUMN",
+        "FRAME",
+        "REVEAL",
+        "GLAZING",
+        "SEAM",
+        "COLUMN_OVERLAP",
+        "SHAFT",
+        "WALL_BAND",
+        "SMALL_SPACE",
     ] = Field(description="边界复核原因码")
     bounds: Bounds = Field(description="原图异常或修复位置的包围盒，单个端点可退化为点")
     sources: list[str] = Field(max_length=16, description="相关墙线、文字或门窗的实例路径，最多十六项")

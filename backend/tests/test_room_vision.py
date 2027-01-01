@@ -88,12 +88,10 @@ def test_invalid_gateway_result(reply, code):
 
 
 def test_endpoint_and_contract():
-    """明确启用 HTTP 才允许明文网关，返回值不能携带修改图纸的指令。"""
-    with httpx.Client() as client:
-        gateway = settings("http://example.invalid/v1")
-        with pytest.raises(ServiceError, match="Unexpected model endpoint"):
-            StructuredModel(gateway, client, VisionFinding)
-        StructuredModel(gateway, client, VisionFinding, allow_http=True)
+    """拒绝非 HTTP 系列地址和内嵌凭据，返回值不能携带修改图纸的指令。"""
+    for url in ("ftp://example.invalid", "http://user@example.invalid", "https://example.invalid/v1?key=test"):
+        with pytest.raises(ValidationError):
+            settings(url)
     with pytest.raises(ValidationError):
         VisionFinding(**ANSWER, exclude=True)
 
@@ -123,6 +121,33 @@ def test_no_answer_or_identity_in_crops():
     preview.entities.append(target.model_copy(update={"id": "sofa", "kind": "LINE", "path": "M800,0 800,900"}))
     assert crop(preview, "other") != original
     assert crop(preview, "other", isolated=True) == original
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_cli_gateway(tmp_path, monkeypatch, scheme):
+    """命令行只需显式开启联网，使用本地传输替身核对 TOML 网关协议。"""
+    import sys
+
+    from scripts import verify_room_vision as cli
+
+    config = tmp_path / "gateway.toml"
+    url = f"{scheme}://example.invalid/v1"
+    config.write_text(
+        f'model_provider="test"\nmodel="{MODEL}"\n[model_providers.test]\nwire_api="responses"\nbase_url="{url}"\nexperimental_bearer_token="test"\n',
+        encoding="utf-8",
+    )
+    calls = []
+
+    def capture(client, request):
+        """拦截 SDK 请求，返回预期的结构化结果。"""
+        calls.append(str(request.url))
+        return response()
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", capture)
+    monkeypatch.setattr(cli, "controls", lambda: [cli.Case("sample", b"sample", "unknown")])
+    monkeypatch.setattr(sys, "argv", ["verify_room_vision", "--output-dir", str(tmp_path), "--codex-config", str(config), "--live"])
+    assert cli.main() == 0
+    assert calls == [url + "/responses"]
 
 
 def test_dry_run_and_local_scores(tmp_path, monkeypatch):

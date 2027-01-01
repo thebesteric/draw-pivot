@@ -43,29 +43,47 @@ _slots = BoundedSemaphore(2)
 
 
 async def initialize_fonts(db: AsyncSession, settings: Settings) -> None:
-    """只把配置目录中的文件登记到系统范围，个人上传不会因重启而公开。"""
+    """登记预置字体，允许内容一致的预置文件接替缺失的上传副本。"""
     repo = FontRepository(db)
     store = FontStore(settings)
+    registered = restored = 0
     async with db.begin():
-        known = {scope.font_name for scope, _ in await repo.entries()}
+        # 已登记的预置文件仍以原摘要为准，上传来源的同名项可能需要恢复。
+        known = {scope.font_name for scope, font in await repo.entries() if font.source == "local"}
         try:
             discovered = await to_thread.run_sync(store.discover, known)
         except OSError:
             logger.warning("无法读取预置字体目录")
             return
         if discovered:
+            # 先在锁外完成文件扫描，再串行复核同名绑定和物理记录，避免多进程重复登记。
             await repo.lock_catalog()
-            known = {scope.font_name for scope, _ in await repo.entries()}
+            bound = {scope.font_name: font.sha256 for scope, font in await repo.entries()}
             for item in discovered:
-                if item["file_name"] in known:
+                name, digest = item["file_name"], item["sha256"]
+                if name in bound and bound[name] != digest:
                     continue
-                font = await repo.by_digest(item["sha256"])
-                if not font:
+                font = await repo.by_digest(digest)
+                if font is None:
                     font = CadFont(**item)
                     db.add(font)
                     await db.flush()
-                await repo.attach(font, item["file_name"], None, False)
-    logger.info("字体目录同步完成 discovered=%s", len(discovered))
+                elif await to_thread.run_sync(store.missing_upload, font):
+                    # 仅更改共享文件定位，不替换摘要、归属编号、授权或全局停用状态。
+                    if (
+                        font.size_bytes != item["size_bytes"]
+                        or font.font_type != item["font_type"]
+                        or await repo.storage_key_used(item["storage_key"])
+                    ):
+                        logger.warning("预置字体与旧记录冲突，跳过恢复 font_id=%s", font.id)
+                        continue
+                    font.source = "local"
+                    font.storage_key = item["storage_key"]
+                    restored += 1
+                if name not in bound:
+                    await repo.attach(font, name, None, False)
+                    registered += 1
+    logger.info("字体目录同步完成 discovered=%s registered=%s restored=%s", len(discovered), registered, restored)
 
 
 class FontService:

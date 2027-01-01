@@ -62,6 +62,18 @@ class FontStore:
             raise StorageUnavailable("FONT_STORAGE", "Unexpected font path.")
         return path
 
+    def missing_upload(self, font: CadFont) -> bool:
+        """只有明确缺失的上传副本可以恢复，访问受限或路径异常时保留原定位。"""
+        if font.source != "upload":
+            return False
+        try:
+            self.path(font).lstat()
+        except FileNotFoundError:
+            return True
+        except (OSError, StorageUnavailable):
+            return False
+        return False
+
     def sources(self, rows: Iterable[tuple[CadFontScope, CadFont]]) -> dict[str, tuple[str, str, str] | None]:
         """按项目、个人、系统的顺序匹配，停用项由后续同名可用字体接替。"""
         sources = {}
@@ -84,7 +96,7 @@ class FontStore:
         return sources
 
     def discover(self, known: set[str]) -> list[dict]:
-        """读取可信目录顶层文件，仅首次登记时计算摘要，异常文件不阻止服务启动。"""
+        """读取可信目录顶层文件，对新登记和待恢复的文件计算摘要，异常文件不阻止服务启动。"""
         items = []
         # 避免目录配置重叠时把个人上传文件登记为系统字体。
         if not self.local.is_dir() or self.local == self.uploads.resolve():

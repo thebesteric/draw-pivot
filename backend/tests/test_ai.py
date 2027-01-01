@@ -1,6 +1,7 @@
 """检验模型工厂的提供方切换、凭据隔离及不同业务输出类型。"""
 
 import json
+import os
 
 import httpx
 import pytest
@@ -17,6 +18,14 @@ class RoomName(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
     name: str = Field(description="测试房间名称")
+
+
+@pytest.fixture(autouse=True)
+def isolate_model_environment(monkeypatch):
+    """隔离进程中已加载的网关配置，避免本机环境覆盖测试文件或旧版配置。"""
+    for name in tuple(os.environ):
+        if name.upper().startswith(("AI_", "VISION_")):
+            monkeypatch.delenv(name)
 
 
 def test_provider_switch(tmp_path, monkeypatch):
@@ -36,12 +45,14 @@ def test_provider_switch(tmp_path, monkeypatch):
     assert second.api_key.get_secret_value() == "test-two" and "test-two" not in repr(second)
 
 
-def test_legacy_settings(monkeypatch):
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_legacy_settings(monkeypatch, scheme):
     """原有视觉配置只供 OpenAI 使用，缺失 DeepSeek 凭据时拒绝创建。"""
-    monkeypatch.setenv("VISION_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("VISION_BASE_URL", f"{scheme}://example.invalid/v1")
     monkeypatch.setenv("VISION_API_KEY", "previous")
     monkeypatch.setenv("VISION_MODEL", "local-openai")
-    assert AISettings(_env_file=None, ai_provider="openai").resolve().model == "local-openai"
+    legacy = AISettings(_env_file=None, ai_provider="openai").resolve()
+    assert legacy.model == "local-openai" and legacy.base_url.scheme == scheme
     with pytest.raises(ValidationError):
         AISettings(_env_file=None, ai_provider="deepseek", ai_deepseek_base_url="https://example.invalid").resolve()
     with pytest.raises(ValidationError):
@@ -50,17 +61,18 @@ def test_legacy_settings(monkeypatch):
         AISettings(_env_file=None, ai_provider="other")
 
 
+@pytest.mark.parametrize("scheme", ["http", "https"])
 @pytest.mark.parametrize("count", [1, 2, 0])
-def test_deepseek_tool_call(count):
-    """验收 Chat Completions 工具模式、网关别名和缺失或重复回答的拒绝行为。"""
+def test_deepseek_tool_call(count, scheme):
+    """两种协议均按原地址发送工具调用，接受网关别名并拒绝缺失或重复的回答。"""
     config = AISettings(
-        _env_file=None, ai_provider="deepseek", ai_deepseek_api_key="local-test", ai_deepseek_base_url="https://example.invalid/router"
+        _env_file=None, ai_provider="deepseek", ai_deepseek_api_key="local-test", ai_deepseek_base_url=f"{scheme}://example.invalid/router"
     ).resolve()
 
     def respond(request):
         """使用真实 SDK 发送到本地替身，校验无 Responses 参数混入。"""
         body = json.loads(request.content)
-        assert str(request.url) == "https://example.invalid/router/chat/completions"
+        assert str(request.url) == f"{scheme}://example.invalid/router/chat/completions"
         assert request.headers["authorization"] == "Bearer local-test"
         assert body["model"] == config.model
         assert "response_format" not in body and "store" not in body
@@ -92,10 +104,11 @@ def test_deepseek_tool_call(count):
             assert error.value.code == "AI_OUTPUT"
 
 
-def test_redirect_blocked():
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_redirect_blocked(scheme):
     """模型工厂拒绝允许自动跳转的外部连接池。"""
     config = AISettings(
-        _env_file=None, ai_provider="openai", ai_openai_base_url="https://example.invalid/v1", ai_openai_api_key="local-test"
+        _env_file=None, ai_provider="openai", ai_openai_base_url=f"{scheme}://example.invalid/v1", ai_openai_api_key="local-test"
     ).resolve()
     with httpx.Client(follow_redirects=True) as client, pytest.raises(ServiceError) as error:
         create_chat_model(config, client)
