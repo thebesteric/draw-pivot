@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { fontFamilies, isDefinitionPoint, type CadEntity, type Drawing } from '../types/cad'
+import { fontFamilies, type Drawing } from '../types/cad'
 
+import { columns, offset, pathStyle, strokeWidth } from '../utils/cadStyle'
 import CadLineMarks from './CadLineMarks.vue'
 import CadGlyphRun from './CadGlyphRun.vue'
 
@@ -10,47 +11,13 @@ const { drawing, viewport } = defineProps<{ drawing: Drawing; viewport: Instance
 const pens = drawing.styles.map(({ color, weight_mm, dashes, font }, id) => ({
   display: 'var(--show-' + id + ', inline)',
   '--ink-native': color,
-  '--mm': Math.max(0.55, weight_mm * 96 / 25.4) + 'px',
+  '--mm': strokeWidth(weight_mm) + 'px',
   '--pattern': dashes.length ? 'var(--dash-' + id + ', none)' : 'none',
   strokeLinecap: dashes.includes(0) ? 'round' as const : undefined,
   fontFamily: font ? 'var(--font-override, ' + fontFamilies[font.family] + ')' : undefined,
   fontWeight: font?.bold ? 700 : undefined,
   fontStyle: font?.italic ? 'italic' : undefined,
 }))
-
-/** 竖排回退时按字格中心放置每列，与服务端使用同一附着点和列距。 */
-function columns(entity: CadEntity) {
-  const lines = entity.text?.split('\n') ?? []
-  const style = drawing.styles[entity.style_id].font!
-  const width = 1 + (lines.length - 1) * 1.25
-  const height = lines.reduce((max, line) => Math.max(max, Array.from(line).length), 0)
-  const left = { start: 0, middle: -width / 2, end: -width }[style.anchor]
-  const top = { alphabetic: -1, central: -height / 2, 'text-before-edge': 0, 'text-after-edge': -height }[style.baseline]
-  return lines.map((line, index) => ({ line, x: left + (lines.length - index - 1) * 1.25 + 0.5 + 'em', y: top + 'em' }))
-}
-
-/** 多行文字按附着点调整首行位置，其余行按同一行距向下排列。 */
-function offset(entity: CadEntity) {
-  const lines = entity.text?.split('\n').length ?? 1
-  const baseline = drawing.styles[entity.style_id].font?.baseline
-  const distance = (lines - 1) * 1.25
-  return (baseline === 'central' ? -distance / 2 : baseline === 'text-after-edge' ? -distance : 0) + 'em'
-}
-
-/** 图案线已有裁剪结果，空结果只描轮廓。遮罩与实体填充均使用闭合面。 */
-function pathStyle(entity: CadEntity) {
-  switch (entity.kind) {
-    case 'WIPEOUT': return 'wipeout'
-    case 'SOLID':
-    case 'TRACE': return 'solid'
-    case 'HATCH': return Object.hasOwn(drawing.patterns, entity.id) ? 'pattern' : 'solid'
-    case 'POINT': return isDefinitionPoint(entity) ? 'point definition-point' : 'point'
-    case 'CIRCLE':
-    case 'ARC':
-    case 'ELLIPSE': return 'curve'
-    default: return ''
-  }
-}
 </script>
 
 <template>
@@ -78,7 +45,7 @@ function pathStyle(entity: CadEntity) {
     <template v-for="entity in drawing.entities" :key="entity.id">
       <path v-if="entity.path" :id="'cad-' + entity.id" :data-entity="entity.id" :data-layer="entity.layer"
         :style="pens[entity.style_id]"
-        :class="pathStyle(entity)" :d="drawing.patterns[entity.id] || entity.path"
+        :class="pathStyle(drawing, entity)" :d="drawing.patterns[entity.id] || entity.path"
         :fill="drawing.gradients[entity.id] ? 'url(#paint-' + entity.id + ')' : undefined"
         fill-rule="evenodd" vector-effect="non-scaling-stroke" />
       <g v-else :id="'cad-' + entity.id" :data-entity="entity.id" :data-layer="entity.layer"
@@ -89,7 +56,8 @@ function pathStyle(entity: CadEntity) {
           dominant-baseline="central" :font-size="entity.height ?? undefined"
           :style="{ display: drawing.runs[entity.id] ? 'var(--fallback-display, none)' : undefined }"
           :transform="'scale(' + (drawing.styles[entity.style_id].font?.width ?? 1) + ' -1)'">
-          <tspan v-for="(column, index) in columns(entity)" :key="index" :x="column.x" :y="column.y">{{ column.line || ' ' }}</tspan>
+          <tspan v-for="(column, index) in columns(entity, drawing.styles[entity.style_id].font!)" :key="index"
+            :x="column.x + 'em'" :y="column.y + 'em'">{{ column.line || ' ' }}</tspan>
         </text>
         <text v-else :text-anchor="drawing.styles[entity.style_id].font?.anchor"
           :dominant-baseline="drawing.styles[entity.style_id].font?.baseline"
@@ -97,7 +65,7 @@ function pathStyle(entity: CadEntity) {
           :transform="'scale(' + (drawing.styles[entity.style_id].font?.width ?? 1) + ' -1)'"
           :font-size="entity.height ?? undefined">
           <tspan v-for="(line, index) in entity.text?.split('\n')" :key="index" x="0"
-            :dy="index ? '1.25em' : offset(entity)">{{ line || ' ' }}</tspan>
+            :dy="index ? '1.25em' : offset(entity, drawing.styles[entity.style_id].font?.baseline) + 'em'">{{ line || ' ' }}</tspan>
         </text>
       </g>
       <CadLineMarks v-if="drawing.line_marks[entity.id]" :style="pens[entity.style_id]" :data-layer="entity.layer"

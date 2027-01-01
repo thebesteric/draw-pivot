@@ -1,3 +1,4 @@
+import { screenDashes } from '../utils/cadStyle'
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import { fontFamilies, isDefinitionPoint, type Drawing, type FontFamily } from '../types/cad'
 
@@ -105,15 +106,7 @@ export function useCadDashes(data: Ref<Drawing | undefined>, svg: Ref<SVGSVGElem
   const dashVars = computed(() => {
     const vars: Record<string, string> = {}
     data.value?.styles.forEach(({ dashes, labels }, id) => {
-      if (!dashes.length) return
-      // 文字与虚线必须使用相同周期，缩小时合并为连续线以免标记发生漂移。
-      if (labels.length) {
-        vars['--dash-' + id] = dashes.reduce((a, b) => a + b, 0) * ratio.value < 5
-          ? 'none' : dashes.map(n => n * ratio.value).join(' ')
-        return
-      }
-      // 屏幕上不可辨的微小间隔设下限，零长点划段由圆头描边表现。
-      vars['--dash-' + id] = dashes.map((n, i) => n === 0 && i % 2 === 0 ? 0 : Math.max(i % 2 ? 2 : 3, n * ratio.value)).join(' ')
+      if (dashes.length) vars['--dash-' + id] = screenDashes(dashes, labels.length, ratio.value).join(' ') || 'none'
     })
     return vars
   })

@@ -31,6 +31,7 @@ M0 的样图收集和写入兼容性验证可与房间识别并行。若字体�
 
 ### 最近一次验证与限制
 
+- **M1.5.4.7 大图交互（2027-01-01）**　在本机用 Playwright 向真实预览组件回放《修正平面方案.dwg》的 58,546 个图元，默认可见 55,338 个。画布区域子节点由 63,103 个降至 5 个。同一段 10 步拖动，WebKit 从 2,394 ms 降至约 50～70 ms，Chrome 从 1,249 ms 降至约 218 ms。松手后清晰重绘另计约 120～135 ms。测量不含后端转换，不代表所有设备。核对整图、定位、图层、配色、框选和关闭。双倍像素密度的 WebKit 曾出现约 770 ms 的长帧，后续连续五轮缩放拖动未复现。[大图回归](../frontend/tests/cadCanvas.spec.ts)和诊断报告共 7 项通过，类型检查及生产构建通过。待用用户的 Safari 原生窗口复核长时间操作。
 - **M1.1.5 登录页重设计**　按确认的暖纸制图桌方案（左右互换：左平面图框、右登录表单）落地 [LoginView.vue](../frontend/src/views/LoginView.vue) 与 [LoginPlanShowcase.vue](../frontend/src/components/LoginPlanShowcase.vue)，清理 [base.css](../frontend/src/styles/base.css) 旧全局登录样式。新增双线裁切角标图框、三房间交互切换高亮、用户名自动聚焦与回车切焦、密码 `CapsLock` 提示及输入时自动清理旧错误。已通过 `vue-tsc --noEmit && vite build` 及 Playwright 1440 / 1024 / 375 多端交互与零溢出实测。
 - **DWG 预览手形光标修复**　在 [CadPreview.vue](../frontend/src/components/CadPreview.vue) 中为底图画布改用白底深描边 SVG 手形光标（保留 `grab` / `grabbing` 回退），规避 Windows Chromium 开启硬件加速时原生 `grab` / `grabbing` 光标呈纯白或不可见的渲染缺陷；在 [useCadViewport.ts](../frontend/src/composables/useCadViewport.ts) 暴露 `panning` 状态，拖动画布经过图元或在点选模式下平移时保持抓握小手。已通过 `vue-tsc --noEmit && vite build` 及 Playwright 浏览器光标与平移状态验证，并同步补充 [工作台交互测试](../frontend/tests/projects.spec.ts) 断言。
 - **M2.1.11.2 墙柱与门窗闭合**　[原图复测](room-reference-validation.md#墙柱与门窗闭合复测)回放 45 个未闭合点，9 处成为候选、8 处保留内部冲突、28 处仍未闭合。重新扫描整图得到 34 个候选、44 处待复核，23 个无名候选需核对。后端常规 161 项通过、20 项按环境跳过，隔离 PostgreSQL 专项 6 项、浏览器回归 7 项、标准精度 18 项及预期拒绝 8 项通过。前端构建及相关 Python 文件 Ruff 检查通过。
@@ -131,6 +132,9 @@ M0 的样图收集和写入兼容性验证可与房间识别并行。若字体�
   - [x] **M1.5.4.4** 浏览器复用图纸、图片和文本，恢复图纸视野、图层和配色，支持主动刷新。
   - [x] **M1.5.4.5** 每次重验项目权限及附件版本，区分用户、字体清单、字体模式及解析版本。
   - [x] **M1.5.4.6** 记录命中统计并验证真实图纸。用《修正平面方案.dwg》测得首次解析 11.15 秒，内存命中约 3 毫秒，重建缓存实例后从磁盘恢复约 0.28 秒，主动刷新约 10.92 秒。四次结果摘要一致，共 58,546 个图元。数据取自本机一次后端测量，不含数据库、传输和界面绘制。
+  - [ ] **M1.5.4.7** 排查用户反馈的 Mac Safari 解析后工作台卡顿。验收要求为实图打开后能连续缩放、平移、切换图层、点选、框选及关闭，且小图仍支持 SVG 操作。
+    - [x] 复现 WebKit 与 Chrome 的交互差异，实施[大图分批绘制](architecture.md#m15-图元解析与绘制顺序)并验证真实图纸、阈值和回退路径。
+    - [ ] 在原生 Safari 工作台连续操作并核对偶发长帧。本机 Safari 未开启远程自动化，WebDriver 无法创建测试会话。Windows 流畅度目前仅有用户反馈。
 - [x] **M1.5.5** 预检问题按对象定位，使用同一份原图和经确认的 CAD 参考图[对照验收](cad-diagnostics-validation.md)。
   - [x] [图纸诊断报告](../frontend/src/components/CadDiagnosticReport.vue)按错误、警告、提示展示影响和处理建议，折叠图元对照表、填充统计与正常省略，支持导出 Markdown。
   - [x] **M1.5.5.1** 在[诊断统计](../backend/adapters/cad/inspector.py)中保留失败、近似显示的对象明细，先覆盖未支持图元、嵌套块及填充降级。关联文件版本、顶层句柄、块内实例路径、图层、类型和原因。保留现有汇总，限制明细数量并标明省略量，正常省略项不作为故障。

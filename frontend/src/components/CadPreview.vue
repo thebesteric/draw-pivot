@@ -20,6 +20,7 @@ import { useCadDisplay, useCadDashes } from '../composables/useCadDisplay'
 import { useAuth } from '../stores/auth'
 import { fontLabels, type Bounds, type CadEntity, type DiagnosticObject } from '../types/cad'
 import CadEntities from './CadEntities.vue'
+import CadCanvas from './CadCanvas.vue'
 import CadLayerPanel from './CadLayerPanel.vue'
 import { useFontRefresh } from '../composables/useFontRefresh'
 import ProjectFontButton from './ProjectFontButton.vue'
@@ -62,8 +63,16 @@ function applyFonts(messages: string[]) {
 }
 
 const { original, weights, linetypes, definitions: showDefinitions, definitionCount: definitions, visible, displayVars } = display
-const { svg, picking, panning, selected, selection, view, full, area, fit, zoom, begin, move, end } = useCadViewport(data, visible)
 const pointPicking = ref(false)
+const canvas = ref<InstanceType<typeof CadCanvas>>()
+const { svg, picking, panning, selected, selection, view, full, area, fit, zoom, begin, move, end } = useCadViewport(
+  data, visible, point => canvas.value?.hit(pointPicking.value ? undefined : point),
+)
+// 按整份快照决定底图类型，避免切换图层时反复创建和销毁数万个节点。
+const large = computed(() => (data.value?.entities.length ?? 0) > 10000)
+const canvasUnavailable = ref(false)
+const useCanvas = computed(() => large.value && !canvasUnavailable.value && typeof Path2D !== 'undefined' && !!Path2D.prototype.addPath)
+const dense = computed(() => !!(large.value && full.value && view.value && view.value[2] > (full.value.max[0] - full.value.min[0]) / 3))
 const { dashVars, ratio, visibleBox } = useCadDashes(data, svg, view)
 const viewport = { view: visibleBox, ratio, linetypes }
 const pen = computed(() => selected.value && data.value?.styles[selected.value.style_id])
@@ -350,13 +359,16 @@ watch([panel, data], ([name, drawing]) => {
     </div>
     <div class="canvas" :class="{ 'cad-original': original, 'cad-weights': weights }">
       <span v-if="fontStatus" class="font-sync" role="status">{{ fontStatus }}</span>
+      <CadCanvas v-if="useCanvas && visibleBox && (full || focus)" ref="canvas" :key="data.font_revision" @unavailable="canvasUnavailable = true"
+        :drawing="data" :visible="visible" :box="visibleBox" :ratio="ratio" :selected="selected"
+        :original="original" :weights="weights" :dense="dense" :linetypes="linetypes" :font="display.font.value" />
       <svg v-if="view && (full || focus)" ref="svg" tabindex="-1" aria-label="模型空间底图" :viewBox="view.join(' ')" :class="{ picking: picking || pointPicking, panning }"
         @wheel.prevent="zoom($event.deltaY < 0 ? 0.84 : 1 / 0.84, $event)"
-        @pointerdown="begin" @pointermove="move" @pointerup="finishGesture" @pointercancel="end" @lostpointercapture="end">
+        @pointerdown="begin" @pointermove="move" @pointerleave="canvas?.hit()" @pointerup="finishGesture" @pointercancel="end" @lostpointercapture="end">
         <!-- 只绑定数值路径和转义后的纯文本。图元沿用源坐标，文字单独恢复朝向。 -->
-        <g transform="scale(1 -1)" :class="{ dense: full && data.entities.length > 10000 && view[2] > (full.max[0] - full.min[0]) / 3 }">
-          <!-- 切换原件会重建组件，单份底图只挂载一次，平移与框选无需比对数万个节点。 -->
-          <g :class="{ 'hide-definitions': !showDefinitions }" :style="[displayVars, linetypes ? dashVars : {}]">
+        <g transform="scale(1 -1)" :class="{ dense }">
+          <!-- 大图只保留交互叠层，视口反变换和选区仍共用 SVG 源坐标。 -->
+          <g v-if="!useCanvas" :class="{ 'hide-definitions': !showDefinitions }" :style="[displayVars, linetypes ? dashVars : {}]">
             <CadEntities :key="data.font_revision" v-memo="[data]" :drawing="data" :viewport="viewport" />
             <use v-if="selected" :href="'#cad-' + selected.id" class="picked" />
           </g>

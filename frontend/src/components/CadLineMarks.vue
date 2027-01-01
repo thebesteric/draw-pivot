@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { visibleMarks } from '../utils/cadStyle'
 import { computed, type Ref } from 'vue'
 import type { EntityStyle, LineMark } from '../types/cad'
 
@@ -13,15 +14,7 @@ const { marks, pen, viewport, styleId } = defineProps<{
 const visible = computed(() => {
   const box = viewport.view.value
   const ratio = viewport.ratio.value
-  if (!box || !viewport.linetypes.value || pen.dashes.reduce((a, b) => a + b, 0) * ratio < 5) return []
-  if (!pen.labels.some(label => label.height * ratio >= 2)) return []
-  const [left, top, width, height] = box
-  return marks.filter(([index, x, y]) => {
-    const label = pen.labels[index]
-    const pad = label.height * (1 + label.text.length * label.font.width)
-    return label.height * ratio >= 2 && x >= left - pad && x <= left + width + pad
-      && -y >= top - pad && -y <= top + height + pad
-  })
+  return box && viewport.linetypes.value ? visibleMarks(pen, marks, box, ratio) : []
 })
 </script>
 

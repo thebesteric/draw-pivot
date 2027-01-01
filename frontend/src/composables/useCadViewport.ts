@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, shallowRef, type Ref } from 'vue'
 import type { Bounds, CadEntity, Drawing, Point } from '../types/cad'
 
 /** 规范反向拖动产生的矩形，保证最小点位于源图左下角。 */
@@ -6,12 +6,12 @@ function rectangle(a: Point, b: Point): Bounds {
   return { min: [Math.min(a[0], b[0]), Math.min(a[1], b[1])], max: [Math.max(a[0], b[0]), Math.max(a[1], b[1])] }
 }
 
-/** 管理世界坐标到 SVG 视口的变换、鼠标和触摸拖动。 */
-export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadEntity[]>) {
+/** 统一管理视口变换和拖动，大图用原图坐标拾取，小图沿用 SVG 元素命中。 */
+export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadEntity[]>, hit?: (point?: Point) => CadEntity | undefined) {
   const svg = ref<SVGSVGElement>()
   const picking = ref(false)
   const panning = ref(false)
-  const selected = ref<CadEntity>()
+  const selected = shallowRef<CadEntity>()
   const selection = ref<Bounds>()
   const draft = ref<Bounds>()
   const view = ref<number[]>()
@@ -63,8 +63,9 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
     const inverse = svg.value?.getScreenCTM()?.inverse()
     if (!inverse || !view.value || event.button !== 0 || drag) return
     svg.value!.setPointerCapture(event.pointerId)
-    const target = (event.target as Element).closest('[data-entity]')?.getAttribute('data-entity') ?? undefined
-    drag = { pointer: event.pointerId, start: point(event, inverse), inverse, view: view.value, target, moved: false }
+    const start = point(event, inverse)
+    const target = (event.target as Element).closest('[data-entity]')?.getAttribute('data-entity') ?? hit?.(start)?.id
+    drag = { pointer: event.pointerId, start, inverse, view: view.value, target, moved: false }
   }
 
   /** 将距外边界六个屏幕像素内的框选端点吸附到图纸边界。 */
@@ -76,14 +77,19 @@ export function useCadViewport(data: Ref<Drawing | undefined>, visible: Ref<CadE
     }) as Point
   }
 
-  /** 拖动超过三个屏幕像素后才执行平移或绘制选区。 */
+  /** 空闲时检测大图悬停，拖动超过三个屏幕像素后才执行平移或绘制选区。 */
   function move(event: PointerEvent) {
+    if (!drag && hit && !picking.value && event.pointerType === 'mouse') {
+      const inverse = svg.value?.getScreenCTM()?.inverse()
+      if (inverse) hit(point(event, inverse))
+    }
     if (!drag || event.pointerId !== drag.pointer) return
     const end = point(event, drag.inverse)
     const dx = end[0] - drag.start[0]
     const dy = end[1] - drag.start[1]
     const pixel = drag.inverse.a
     if (!drag.moved && Math.hypot(dx, dy) < pixel * 3) return
+    if (!drag.moved) hit?.()
     drag.moved = true
     if (picking.value) {
       draft.value = rectangle(snap(drag.start, pixel * 6), snap(end, pixel * 6))
